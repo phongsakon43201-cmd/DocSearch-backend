@@ -27,3 +27,23 @@ _Avoid_: File hash
 **QuotaRefund**:
 The return of storage capacity to a tenant when an active **Document** is removed or reduced in size.
 _Avoid_: Credit, refund transaction
+
+**DocumentChunk**:
+A searchable passage associated with one **DocumentVersion**, carrying the context needed to find and authorize that passage.
+_Avoid_: Segment, vector record
+
+**VectorCollection**:
+A named searchable space containing **DocumentChunks** and the descriptive information needed to retrieve them.
+_Avoid_: Index, vector table
+
+**RoleAccessFilter**:
+The rule that limits a search to **DocumentChunks** visible to a tenant and the roles held by the searching user.
+_Avoid_: ACL query
+
+**QuantizationTier**:
+A chosen balance between the storage footprint of searchable representations and the resources used to retrieve them.
+_Avoid_: Compression mode
+
+**RouteAffinity**:
+A preference for sending related searches to the same serving route so they can share locality.
+_Avoid_: Sticky session

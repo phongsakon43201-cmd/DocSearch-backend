@@ -40,8 +40,8 @@ def build_v119_collection_config(dense_dims: int = 1024, mode: str = "tq4_pinned
             "on_disk": True,       # memory="cold" (originals on NVMe disk)
         }
         quant_cfg: Optional[Dict[str, Any]] = {
-            "turboquant": {
-                "bits": 4,
+            "turbo": {
+                "bits": "bits4",
                 "always_ram": True,  # memory="pinned" (quantized vectors pinned in RAM)
             }
         }

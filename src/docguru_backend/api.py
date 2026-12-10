@@ -1,5 +1,6 @@
 ﻿from __future__ import annotations
 
+import asyncio
 from contextlib import asynccontextmanager
 
 import asyncpg
@@ -7,6 +8,8 @@ from fastapi import FastAPI, File, Form, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
+
+from docguru_backend.qdrant_store import QdrantStore
 
 from docguru_backend.storage_service import (
     DocumentNotFound,
@@ -24,15 +27,17 @@ class TenantRequest(BaseModel):
     storage_limit_bytes: int = Field(ge=0)
 
 
-def create_app(database_url: str) -> FastAPI:
+def create_app(database_url: str, qdrant_store: QdrantStore | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         pool = await asyncpg.create_pool(database_url, min_size=1, max_size=10)
-        async with pool.acquire() as connection:
-            await connection.execute(migration_sql())
-        app.state.pool = pool
-        app.state.storage = StorageService(pool)
         try:
+            async with pool.acquire() as connection:
+                await connection.execute(migration_sql())
+            app.state.pool = pool
+            if qdrant_store is not None:
+                await asyncio.to_thread(qdrant_store.initialize)
+            app.state.storage = StorageService(pool, qdrant_store=qdrant_store)
             yield
         finally:
             await pool.close()

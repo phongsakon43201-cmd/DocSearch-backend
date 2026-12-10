@@ -1,9 +1,12 @@
 ﻿from __future__ import annotations
 
+import asyncio
 import hashlib
 from pathlib import Path
 
 import asyncpg
+
+from docguru_backend.qdrant_store import QdrantStore
 
 SUPPORTED_EXTENSIONS = frozenset({".txt", ".docx", ".csv", ".xlsx", ".pdf", ".pst"})
 MAX_UPLOAD_BYTES = 100 * 1024 * 1024
@@ -28,8 +31,9 @@ class InvalidTenant(Exception):
 class StorageService:
     """Own document lifecycle, active quota accounting, and version history."""
 
-    def __init__(self, pool: asyncpg.Pool):
+    def __init__(self, pool: asyncpg.Pool, qdrant_store: QdrantStore | None = None):
         self._pool = pool
+        self._qdrant_store = qdrant_store
 
     async def create_tenant(self, tenant_id: str, storage_limit_bytes: int) -> dict:
         if not tenant_id.strip() or storage_limit_bytes < 0:
@@ -77,11 +81,30 @@ class StorageService:
                     file_id,
                 )
                 if document and not document["is_deleted"] and document["content_hash"] == content_hash:
+                    qdrant_unchanged = False
+                    if self._qdrant_store is not None:
+                        qdrant_unchanged = await asyncio.to_thread(
+                            self._qdrant_store.is_unchanged,
+                            tenant_id,
+                            file_id,
+                            content_hash,
+                        )
+                        if not qdrant_unchanged:
+                            await asyncio.to_thread(
+                                self._qdrant_store.index_document,
+                                tenant_id=tenant_id,
+                                doc_id=file_id,
+                                version=document["current_version"],
+                                content_hash=content_hash,
+                                content=content,
+                                filename=filename,
+                            )
                     return {
                         "action": "SKIP_REEMBED",
                         "file_id": file_id,
                         "version": document["current_version"],
                         "content_hash": content_hash,
+                        "is_unchanged": qdrant_unchanged or self._qdrant_store is None,
                     }
 
                 old_size = (
@@ -146,6 +169,16 @@ class StorageService:
                         delta,
                         "CHARGE" if delta > 0 else "REFUND",
                     )
+                if self._qdrant_store is not None:
+                    await asyncio.to_thread(
+                        self._qdrant_store.index_document,
+                        tenant_id=tenant_id,
+                        doc_id=file_id,
+                        version=version,
+                        content_hash=content_hash,
+                        content=content,
+                        filename=filename,
+                    )
         return {
             "action": "EMBED_REQUIRED",
             "file_id": file_id,
@@ -197,6 +230,8 @@ class StorageService:
                         deleted["current_version"],
                         -refund,
                     )
+                if self._qdrant_store is not None:
+                    await asyncio.to_thread(self._qdrant_store.soft_delete, tenant_id, file_id)
         return {"deleted": True, "refunded_bytes": refund}
 
     async def get_quota(self, tenant_id: str) -> dict:
