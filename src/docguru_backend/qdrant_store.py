@@ -1,20 +1,25 @@
 from __future__ import annotations
 
-import hashlib
-import re
 import uuid
-from collections import Counter
+from contextvars import ContextVar
 from typing import Callable, Sequence
 
 from qdrant_client import QdrantClient, models
 
+from docguru_backend.contracts import (
+    COLLECTION_NAME,
+    DENSE_DIMENSIONS,
+    DENSE_VECTOR_NAME,
+    DocSearchChunkPayload,
+    PAYLOAD_INDEX_SPECS,
+    SPARSE_VECTOR_NAME,
+    SPARSE_MODIFIER,
+    build_sparse_bm25_vector,
+)
 
-DEFAULT_COLLECTION = "docsearch_prod"
+
+DEFAULT_COLLECTION = COLLECTION_NAME
 _POINT_NAMESPACE = uuid.UUID("b118b663-c564-4d1e-ae07-486723e0e756")
-
-
-def _word_id(word: str) -> int:
-    return int.from_bytes(hashlib.sha1(word.encode("utf-8")).digest()[:4], "big")
 
 
 class QdrantStore:
@@ -25,7 +30,7 @@ class QdrantStore:
         url: str,
         *,
         collection: str = DEFAULT_COLLECTION,
-        dense_size: int = 1024,
+        dense_size: int = DENSE_DIMENSIONS,
         api_key: str | None = None,
         embedder: Callable[[str], Sequence[float]] | None = None,
         client: QdrantClient | None = None,
@@ -34,13 +39,28 @@ class QdrantStore:
         self.dense_size = dense_size
         self.embedder = embedder
         self.client = client or QdrantClient(url=url, api_key=api_key)
+        self._route_affinity: ContextVar[str | None] = ContextVar(
+            "qdrant_route_affinity", default=None
+        )
+        remote = getattr(self.client, "_client", None)
+        openapi = getattr(remote, "openapi_client", None)
+        search_api = getattr(openapi, "search_api", None)
+        api_client = getattr(search_api, "api_client", None)
+        if api_client is not None:
+            def add_route_affinity(request, call_next):
+                affinity = self._route_affinity.get()
+                if affinity:
+                    request.headers["X-Qdrant-Route-Affinity"] = affinity
+                return call_next(request)
+
+            api_client.add_middleware(add_route_affinity)
 
     def initialize(self) -> None:
         if not self.client.collection_exists(self.collection):
             self.client.create_collection(
                 collection_name=self.collection,
                 vectors_config={
-                    "dense": models.VectorParams(
+                    DENSE_VECTOR_NAME: models.VectorParams(
                         size=self.dense_size,
                         distance=models.Distance.COSINE,
                         on_disk=True,
@@ -52,34 +72,34 @@ class QdrantStore:
                         ),
                     )
                 },
-                sparse_vectors_config={
-                    "bm25": models.SparseVectorParams(modifier=models.Modifier.IDF)
-                },
+                sparse_vectors_config={SPARSE_VECTOR_NAME: models.SparseVectorParams(
+                    modifier=models.Modifier[SPARSE_MODIFIER.upper()]
+                )},
                 hnsw_config=models.HnswConfigDiff(payload_m=16, m=0),
             )
 
-        keyword = models.KeywordIndexParams(type=models.KeywordIndexType.KEYWORD)
-        indexes = (
-            ("tenant_id", models.KeywordIndexParams(type=models.KeywordIndexType.KEYWORD, is_tenant=True)),
-            ("doc_id", keyword),
-            ("content_hash", keyword),
-            ("version", models.IntegerIndexParams(type=models.IntegerIndexType.INTEGER)),
-            ("is_latest", models.BoolIndexParams(type=models.BoolIndexType.BOOL)),
-            ("allowed_roles", keyword),
-            ("file_path", models.KeywordIndexParams(type=models.KeywordIndexType.KEYWORD, prefix=True)),
-            ("page_number", models.IntegerIndexParams(type=models.IntegerIndexType.INTEGER)),
-            (
-                "chunk_text",
-                models.TextIndexParams(
-                    type=models.TextIndexType.TEXT,
-                    tokenizer=models.TokenizerType.WHITESPACE,
-                    lowercase=True,
-                ),
-            ),
-            ("pageindex_doc_id", keyword),
-        )
         existing = self.client.get_collection(self.collection).payload_schema or {}
-        for field_name, field_schema in indexes:
+        for index_spec in PAYLOAD_INDEX_SPECS:
+            field_name = index_spec["field_name"]
+            schema = index_spec["field_schema"]
+            schema = {"type": schema} if isinstance(schema, str) else schema
+            field_type = schema["type"]
+            if field_type == "keyword":
+                field_schema = models.KeywordIndexParams(
+                    type=models.KeywordIndexType.KEYWORD,
+                    is_tenant=schema.get("is_tenant", False),
+                    prefix=schema.get("prefix", False),
+                )
+            elif field_type == "integer":
+                field_schema = models.IntegerIndexParams(type=models.IntegerIndexType.INTEGER)
+            elif field_type == "bool":
+                field_schema = models.BoolIndexParams(type=models.BoolIndexType.BOOL)
+            else:
+                field_schema = models.TextIndexParams(
+                    type=models.TextIndexType.TEXT,
+                    tokenizer=models.TokenizerType[schema["tokenizer"].upper()],
+                    lowercase=schema["lowercase"],
+                )
             if field_name not in existing:
                 self.client.create_payload_index(
                     self.collection,
@@ -135,16 +155,15 @@ class QdrantStore:
         dense_vector = list(self.embedder(text))
         if len(dense_vector) != self.dense_size:
             raise ValueError(f"embedder must return {self.dense_size} dimensions")
-        tokens = re.findall(r"\S+", text.lower())
-        counts = Counter(_word_id(token) for token in tokens)
+        sparse_indices, sparse_values = build_sparse_bm25_vector(text)
         sparse_vector = models.SparseVector(
-            indices=sorted(counts), values=[float(counts[index]) for index in sorted(counts)]
+            indices=sparse_indices, values=sparse_values
         )
         chunk_index = 0
         point_id = str(
             uuid.uuid5(_POINT_NAMESPACE, f"{tenant_id}\0{doc_id}\0{version}\0{chunk_index}")
         )
-        payload = {
+        payload = DocSearchChunkPayload.model_validate({
             "tenant_id": tenant_id,
             "doc_id": doc_id,
             "content_hash": content_hash,
@@ -155,10 +174,10 @@ class QdrantStore:
             "page_number": 1,
             "chunk_text": text,
             "pageindex_doc_id": doc_id,
-        }
+        }).model_dump()
         self.client.upsert(
             self.collection,
-            points=[models.PointStruct(id=point_id, vector={"dense": dense_vector, "bm25": sparse_vector}, payload=payload)],
+            points=[models.PointStruct(id=point_id, vector={DENSE_VECTOR_NAME: dense_vector, SPARSE_VECTOR_NAME: sparse_vector}, payload=payload)],
             wait=True,
         )
         self._deprecate_prior_versions(tenant_id, doc_id, version)
@@ -225,6 +244,10 @@ class QdrantStore:
             with_payload=True,
         )
 
+    @staticmethod
+    def sparse_query_vectors(text: str) -> tuple[list[int], list[float]]:
+        return build_sparse_bm25_vector(text)
+
     def hybrid_search_rrf(
         self,
         *,
@@ -235,14 +258,17 @@ class QdrantStore:
         sparse_values: Sequence[float],
         limit: int = 10,
         file_path_prefix: str | None = None,
+        route_affinity: str | None = None,
     ):
         access_filter = self._rbac_filter(tenant_id, user_roles, file_path_prefix)
-        return self.client.query_points(
+        affinity_token = self._route_affinity.set(route_affinity)
+        try:
+            return self.client.query_points(
             collection_name=self.collection,
             prefetch=[
                 models.Prefetch(
                     query=list(dense_vector),
-                    using="dense",
+                    using=DENSE_VECTOR_NAME,
                     limit=limit * 3,
                     filter=access_filter,
                     params=models.SearchParams(
@@ -253,14 +279,40 @@ class QdrantStore:
                     query=models.SparseVector(
                         indices=list(sparse_indices), values=list(sparse_values)
                     ),
-                    using="bm25",
+                    using=SPARSE_VECTOR_NAME,
                     limit=limit * 3,
                     filter=access_filter,
                 ),
             ],
             query=models.FusionQuery(fusion=models.Fusion.RRF),
             limit=limit,
-            with_payload=True,
+                with_payload=True,
+            )
+        finally:
+            self._route_affinity.reset(affinity_token)
+
+    def hybrid_query_rrf(
+        self,
+        *,
+        tenant_id: str,
+        user_roles: Sequence[str],
+        dense_vector: Sequence[float],
+        sparse_indices: Sequence[int],
+        sparse_values: Sequence[float],
+        limit: int = 10,
+        file_path_prefix: str | None = None,
+        route_affinity: str | None = None,
+    ):
+        """Run an authorized hybrid RRF query through the Qdrant query_points API."""
+        return self.hybrid_search_rrf(
+            tenant_id=tenant_id,
+            user_roles=user_roles,
+            dense_vector=dense_vector,
+            sparse_indices=sparse_indices,
+            sparse_values=sparse_values,
+            limit=limit,
+            file_path_prefix=file_path_prefix,
+            route_affinity=route_affinity,
         )
 
     def build_affinity_headers(self, user_or_session_id: str) -> dict[str, str]:

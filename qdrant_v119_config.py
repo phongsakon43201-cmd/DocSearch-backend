@@ -25,13 +25,24 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
+sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
+from docguru_backend.contracts import (  # noqa: E402
+    COLLECTION_NAME,
+    DENSE_DIMENSIONS,
+    DENSE_VECTOR_NAME,
+    PAYLOAD_INDEX_SPECS,
+    SPARSE_MODIFIER,
+    SPARSE_VECTOR_NAME,
+)
 
-DEFAULT_COLLECTION = "docsearch_prod"
+DEFAULT_COLLECTION = COLLECTION_NAME
 
 
-def build_v119_collection_config(dense_dims: int = 1024, mode: str = "tq4_pinned") -> Dict[str, Any]:
+def build_v119_collection_config(dense_dims: int = DENSE_DIMENSIONS, mode: str = "tq4_pinned") -> Dict[str, Any]:
     """Builds Qdrant v1.19+ collection schema for `docsearch_prod`."""
     if mode == "tq4_pinned":
         dense_cfg: Dict[str, Any] = {
@@ -57,9 +68,9 @@ def build_v119_collection_config(dense_dims: int = 1024, mode: str = "tq4_pinned
         raise ValueError(f"Unsupported mode: {mode}")
 
     body: Dict[str, Any] = {
-        "vectors": {"dense": dense_cfg},
+        "vectors": {DENSE_VECTOR_NAME: dense_cfg},
         "sparse_vectors": {
-            "bm25": {"modifier": "idf"},  # Language-Neutral BM25 + Per-Tenant IDF
+            SPARSE_VECTOR_NAME: {"modifier": SPARSE_MODIFIER},  # Language-Neutral BM25 + Per-Tenant IDF
         },
         "hnsw_config": {
             "payload_m": 16,
@@ -73,25 +84,7 @@ def build_v119_collection_config(dense_dims: int = 1024, mode: str = "tq4_pinned
 
 def build_payload_index_schemas() -> List[Dict[str, Any]]:
     """All 10 Payload Indexes matching the Engineer 2 DocSearch v1.19+ specification."""
-    return [
-        {"field_name": "tenant_id", "field_schema": {"type": "keyword", "is_tenant": True}},
-        {"field_name": "doc_id", "field_schema": "keyword"},
-        {"field_name": "content_hash", "field_schema": "keyword"},
-        {"field_name": "version", "field_schema": "integer"},
-        {"field_name": "is_latest", "field_schema": "bool"},
-        {"field_name": "allowed_roles", "field_schema": "keyword"},
-        {"field_name": "file_path", "field_schema": {"type": "keyword", "prefix": True}},
-        {"field_name": "page_number", "field_schema": "integer"},
-        {
-            "field_name": "chunk_text",
-            "field_schema": {
-                "type": "text",
-                "tokenizer": "whitespace",  # Language-neutral (disables English stemmer for Thai)
-                "lowercase": True,
-            },
-        },
-        {"field_name": "pageindex_doc_id", "field_schema": "keyword"},
-    ]
+    return [dict(spec) for spec in PAYLOAD_INDEX_SPECS]
 
 
 def build_affinity_headers(session_or_user_id: str, api_key: str = "") -> Dict[str, str]:

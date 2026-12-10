@@ -1,0 +1,150 @@
+from __future__ import annotations
+
+import asyncio
+from datetime import date
+
+from docguru_backend.duckdb_router import DuckDBRouter, TabularQueryAdapter
+from docguru_backend.rerank_client import RerankClient, RerankerAdapter
+
+
+class QueryQuotaExceeded(Exception):
+    pass
+
+
+class QueryTenantNotFound(Exception):
+    pass
+
+
+ABSTENTION_ANSWER = "ไม่พบในเอกสาร"
+
+
+class QueryService:
+    def __init__(
+        self,
+        pool,
+        qdrant_store,
+        *,
+        reranker: RerankerAdapter | None = None,
+        duckdb_router: TabularQueryAdapter | None = None,
+    ):
+        self._pool = pool
+        self._qdrant = qdrant_store
+        self._reranker = reranker or RerankClient()
+        self._duckdb = duckdb_router or DuckDBRouter()
+
+    async def query(self, *, tenant_id, question, user_id=None, session_id=None,
+                    user_roles=(), file_path_prefix=None, limit=10):
+        await self._precheck_quota(tenant_id)
+        if self._qdrant is None:
+            raise RuntimeError("Qdrant query adapter is not configured")
+        if self._qdrant.embedder is None:
+            raise RuntimeError("QdrantStore requires an embedder to query documents")
+        dense = await asyncio.to_thread(self._qdrant.embedder, question)
+        sparse_indices, sparse_values = self._qdrant.sparse_query_vectors(question)
+        affinity = session_id or user_id
+        result = await asyncio.to_thread(
+            self._qdrant.hybrid_query_rrf,
+            tenant_id=tenant_id,
+            user_roles=user_roles,
+            dense_vector=dense,
+            sparse_indices=sparse_indices,
+            sparse_values=sparse_values,
+            limit=limit,
+            file_path_prefix=file_path_prefix,
+            route_affinity=affinity,
+        )
+        candidates = [
+            {"score": float(point.score or 0), **(point.payload or {})}
+            for point in result.points
+        ]
+        candidates = self._reranker.rank(question, candidates)
+        abstained, top_score = self._reranker.abstains(candidates)
+        if abstained:
+            answer = ABSTENTION_ANSWER
+            sources = []
+        elif candidates and self._duckdb.is_tabular(question, candidates):
+            answer = await asyncio.to_thread(self._duckdb.answer, question, candidates)
+            sources = candidates[:limit]
+        else:
+            answer = candidates[0].get("chunk_text", "") if candidates else ABSTENTION_ANSWER
+            abstained = not bool(candidates)
+            if abstained:
+                sources = []
+            else:
+                sources = candidates[:limit]
+        await self._debit_and_log(
+            tenant_id=tenant_id, user_id=user_id, session_id=session_id,
+            question=question, answer=answer, abstained=abstained,
+            top_score=top_score, threshold=self._reranker.threshold,
+        )
+        return {
+            "answer": answer,
+            "abstained": abstained,
+            "top_score": top_score,
+            "threshold": self._reranker.threshold,
+            "sources": sources,
+        }
+
+    async def _precheck_quota(self, tenant_id):
+        async with self._pool.acquire() as connection:
+            quota = await connection.fetchrow(
+                "SELECT plan_type, query_limit_monthly, queries_used_month, query_month, date_trunc('month', now())::date AS current_month FROM tenant_quotas WHERE tenant_id=$1",
+                tenant_id,
+            )
+        if quota is None:
+            raise QueryTenantNotFound
+        used = quota["queries_used_month"] if quota["query_month"] == quota["current_month"] else 0
+        if (quota["plan_type"] == "cloud" and quota["query_limit_monthly"] is not None
+                and used >= quota["query_limit_monthly"]):
+            raise QueryQuotaExceeded
+
+    async def _debit_and_log(self, *, tenant_id, user_id, session_id, question,
+                             answer, abstained, top_score, threshold):
+        async with self._pool.acquire() as connection:
+            async with connection.transaction():
+                quota = await connection.fetchrow(
+                    "SELECT plan_type, query_limit_monthly, queries_used_month, query_month, date_trunc('month', now())::date AS current_month FROM tenant_quotas WHERE tenant_id=$1 FOR UPDATE",
+                    tenant_id,
+                )
+                if quota is None:
+                    raise QueryTenantNotFound
+                month_start = quota["current_month"]
+                used = quota["queries_used_month"] if quota["query_month"] == month_start else 0
+                if (quota["plan_type"] == "cloud" and quota["query_limit_monthly"] is not None
+                        and used >= quota["query_limit_monthly"]):
+                    raise QueryQuotaExceeded
+                if quota["plan_type"] == "cloud":
+                    await connection.execute(
+                        "UPDATE tenant_quotas SET queries_used_month=$2+1, query_month=$3 WHERE tenant_id=$1",
+                        tenant_id,
+                        used,
+                        month_start,
+                    )
+                await connection.execute(
+                    """INSERT INTO chat_history
+                       (tenant_id,user_id,session_id,question,answer,abstained,top_score,threshold)
+                       VALUES ($1,$2,$3,$4,$5,$6,$7,$8)""",
+                    tenant_id, user_id, session_id, question, answer, abstained, top_score, threshold,
+                )
+
+    async def export_chat_logs(self, *, tenant_id, start_date=None, end_date=None,
+                               dislike=None, limit=1000, offset=0):
+        start_date = date.fromisoformat(start_date) if isinstance(start_date, str) else start_date
+        end_date = date.fromisoformat(end_date) if isinstance(end_date, str) else end_date
+        async with self._pool.acquire() as connection:
+            exists = await connection.fetchval(
+                "SELECT EXISTS(SELECT 1 FROM tenant_quotas WHERE tenant_id=$1)", tenant_id
+            )
+            if not exists:
+                raise QueryTenantNotFound
+            async with connection.transaction():
+                async for row in connection.cursor(
+                    """SELECT created_at, dislike, question, answer FROM chat_history
+                   WHERE tenant_id=$1 AND ($2::date IS NULL OR created_at::date >= $2::date)
+                     AND ($3::date IS NULL OR created_at::date <= $3::date)
+                     AND ($4::boolean IS NULL OR dislike=$4)
+                   ORDER BY created_at,id LIMIT $5 OFFSET $6""",
+                    tenant_id, start_date, end_date, dislike, limit, offset,
+                    prefetch=100,
+                ):
+                    yield row

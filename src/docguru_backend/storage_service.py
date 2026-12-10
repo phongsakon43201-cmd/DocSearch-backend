@@ -35,17 +35,32 @@ class StorageService:
         self._pool = pool
         self._qdrant_store = qdrant_store
 
-    async def create_tenant(self, tenant_id: str, storage_limit_bytes: int) -> dict:
+    async def create_tenant(
+        self,
+        tenant_id: str,
+        storage_limit_bytes: int,
+        *,
+        plan_type: str = "cloud",
+        query_limit_monthly: int | None = None,
+    ) -> dict:
         if not tenant_id.strip() or storage_limit_bytes < 0:
+            raise InvalidTenant
+        if plan_type not in {"cloud", "on_premise"}:
+            raise InvalidTenant
+        if query_limit_monthly is not None and query_limit_monthly < 0:
             raise InvalidTenant
         async with self._pool.acquire() as connection:
             try:
                 row = await connection.fetchrow(
-                    """INSERT INTO tenant_quotas (tenant_id, storage_limit_bytes)
-                       VALUES ($1, $2)
-                       RETURNING tenant_id, storage_limit_bytes, storage_used_bytes""",
+                    """INSERT INTO tenant_quotas
+                       (tenant_id, storage_limit_bytes, plan_type, query_limit_monthly)
+                       VALUES ($1, $2, $3, $4)
+                       RETURNING tenant_id, storage_limit_bytes, storage_used_bytes,
+                                 plan_type, query_limit_monthly, queries_used_month""",
                     tenant_id,
                     storage_limit_bytes,
+                    plan_type,
+                    query_limit_monthly,
                 )
             except asyncpg.UniqueViolationError as error:
                 raise InvalidTenant from error
@@ -262,5 +277,11 @@ class StorageService:
 
 
 def migration_sql() -> str:
-    migration = Path(__file__).resolve().parents[2] / "migrations" / "001_storage_versioning_quota.sql"
-    return migration.read_text(encoding="utf-8-sig")
+    migrations = Path(__file__).resolve().parents[2] / "migrations"
+    return "\n".join(
+        (migrations / filename).read_text(encoding="utf-8-sig")
+        for filename in (
+            "001_storage_versioning_quota.sql",
+            "002_query_metering_chat_history.sql",
+        )
+    )

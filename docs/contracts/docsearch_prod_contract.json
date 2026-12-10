@@ -1,0 +1,147 @@
+{
+  "collection": {
+    "name": "docsearch_prod",
+    "vectors": {
+      "dense": {
+        "size": 1024,
+        "distance": "Cosine",
+        "on_disk": true,
+        "quantization": {
+          "type": "tq4_pinned",
+          "bits": "bits4",
+          "always_ram": true
+        }
+      }
+    },
+    "sparse_vectors": {
+      "bm25": {
+        "modifier": "idf"
+      }
+    },
+    "hnsw_config": {
+      "payload_m": 16,
+      "m": 0
+    }
+  },
+  "sparse_vector_contract": {
+    "vector_name": "bm25",
+    "modifier": "idf",
+    "indices": "list[int] uint32 token IDs",
+    "values": "list[float] term frequencies / weights",
+    "tokenization": "Whitespace-split, lowercased, language-neutral tokens; compatible with Engineer 1 ingest_qdrant.py.",
+    "token_id": "First 32 bits of SHA-1 over each UTF-8 token, interpreted big-endian."
+  },
+  "payload_indexes": [
+    {
+      "field_name": "tenant_id",
+      "field_schema": {
+        "type": "keyword",
+        "is_tenant": true
+      }
+    },
+    {
+      "field_name": "doc_id",
+      "field_schema": "keyword"
+    },
+    {
+      "field_name": "content_hash",
+      "field_schema": "keyword"
+    },
+    {
+      "field_name": "version",
+      "field_schema": "integer"
+    },
+    {
+      "field_name": "is_latest",
+      "field_schema": "bool"
+    },
+    {
+      "field_name": "allowed_roles",
+      "field_schema": "keyword"
+    },
+    {
+      "field_name": "file_path",
+      "field_schema": {
+        "type": "keyword",
+        "prefix": true
+      }
+    },
+    {
+      "field_name": "page_number",
+      "field_schema": "integer"
+    },
+    {
+      "field_name": "chunk_text",
+      "field_schema": {
+        "type": "text",
+        "tokenizer": "whitespace",
+        "lowercase": true
+      }
+    },
+    {
+      "field_name": "pageindex_doc_id",
+      "field_schema": "keyword"
+    }
+  ],
+  "payload_schema": {
+    "properties": {
+      "tenant_id": {
+        "title": "Tenant Id",
+        "type": "string"
+      },
+      "doc_id": {
+        "title": "Doc Id",
+        "type": "string"
+      },
+      "content_hash": {
+        "title": "Content Hash",
+        "type": "string"
+      },
+      "version": {
+        "title": "Version",
+        "type": "integer"
+      },
+      "is_latest": {
+        "title": "Is Latest",
+        "type": "boolean"
+      },
+      "allowed_roles": {
+        "items": {
+          "type": "string"
+        },
+        "title": "Allowed Roles",
+        "type": "array"
+      },
+      "file_path": {
+        "title": "File Path",
+        "type": "string"
+      },
+      "page_number": {
+        "title": "Page Number",
+        "type": "integer"
+      },
+      "chunk_text": {
+        "title": "Chunk Text",
+        "type": "string"
+      },
+      "pageindex_doc_id": {
+        "title": "Pageindex Doc Id",
+        "type": "string"
+      }
+    },
+    "required": [
+      "tenant_id",
+      "doc_id",
+      "content_hash",
+      "version",
+      "is_latest",
+      "allowed_roles",
+      "file_path",
+      "page_number",
+      "chunk_text",
+      "pageindex_doc_id"
+    ],
+    "title": "DocSearchChunkPayload",
+    "type": "object"
+  }
+}
