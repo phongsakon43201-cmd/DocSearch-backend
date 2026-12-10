@@ -1,15 +1,25 @@
 ﻿from __future__ import annotations
 
 import asyncio
+import base64
 import csv
+import hmac
 import io
+import json
+import os
 from contextlib import asynccontextmanager
 from datetime import date
 
 import asyncpg
-from fastapi import FastAPI, File, Form, Query, UploadFile
+from fastapi import (
+    BackgroundTasks, Depends, FastAPI, File, Form, Header, HTTPException,
+    Query, Request, UploadFile,
+)
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
+from typing import Annotated
+from uuid import UUID
+
 from pydantic import BaseModel, Field
 
 from docguru_backend.qdrant_store import QdrantStore
@@ -29,6 +39,11 @@ from docguru_backend.query_service import (
     QueryTenantNotFound,
 )
 from docguru_backend.rerank_client import RerankClient
+from docguru_backend.api_key_service import ApiKeyNotFound, ApiKeyService, InvalidApiKeyScopes
+from docguru_backend.line_webhook_service import (
+    HttpxLineContentFetcher, LineContentFetcher, LineWebhookService,
+    ReceiptInspectorAdapter, StubReceiptInspectorAdapter,
+)
 
 
 class TenantRequest(BaseModel):
@@ -48,11 +63,17 @@ class QueryRequest(BaseModel):
     limit: int = Field(default=10, ge=1, le=100)
 
 
+class ApiKeyRequest(BaseModel):
+    scopes: list[str] = Field(default_factory=lambda: ["query"], min_length=1)
+
+
 def create_app(
     database_url: str,
     qdrant_store: QdrantStore | None = None,
     *,
     rerank_threshold: float = 0.01,
+    line_content_fetcher: LineContentFetcher | None = None,
+    receipt_inspector: ReceiptInspectorAdapter | None = None,
 ) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -66,6 +87,12 @@ def create_app(
             app.state.storage = StorageService(pool, qdrant_store=qdrant_store)
             app.state.query = QueryService(
                 pool, qdrant_store, reranker=RerankClient(rerank_threshold)
+            )
+            app.state.api_keys = ApiKeyService(pool)
+            app.state.line_webhook = LineWebhookService(
+                pool,
+                line_content_fetcher or HttpxLineContentFetcher(),
+                receipt_inspector or StubReceiptInspectorAdapter(),
             )
             yield
         finally:
@@ -130,6 +157,95 @@ def create_app(
             return await app.state.storage.get_quota(tenant_id)
         except TenantNotFound as error:
             return JSONResponse(status_code=404, content={"error": "TENANT_NOT_FOUND"})
+
+    @app.post("/v1/tenants/{tenant_id}/api-keys", status_code=201)
+    async def create_api_key(tenant_id: str, request: ApiKeyRequest):
+        try:
+            return await app.state.api_keys.create(tenant_id, request.scopes)
+        except ApiKeyNotFound:
+            return JSONResponse(status_code=404, content={"error": "TENANT_NOT_FOUND"})
+        except InvalidApiKeyScopes:
+            return JSONResponse(status_code=400, content={"error": "INVALID_SCOPES"})
+
+    @app.get("/v1/tenants/{tenant_id}/api-keys")
+    async def list_api_keys(tenant_id: str):
+        return await app.state.api_keys.list(tenant_id)
+
+    @app.post("/v1/tenants/{tenant_id}/api-keys/{key_id}/revoke")
+    async def revoke_api_key(tenant_id: str, key_id: str):
+        try:
+            await app.state.api_keys.revoke(tenant_id, key_id)
+        except ApiKeyNotFound:
+            return JSONResponse(status_code=404, content={"error": "API_KEY_NOT_FOUND"})
+        return {"revoked": True}
+
+    @app.delete("/v1/tenants/{tenant_id}/api-keys/{key_id}", status_code=204)
+    async def delete_api_key(tenant_id: str, key_id: str):
+        try:
+            await app.state.api_keys.delete(tenant_id, key_id)
+        except ApiKeyNotFound:
+            return JSONResponse(status_code=404, content={"error": "API_KEY_NOT_FOUND"})
+
+    async def verify_api_key(x_api_key: Annotated[str | None, Header()] = None):
+        if not x_api_key:
+            raise HTTPException(status_code=401, detail="INVALID_API_KEY")
+        key = await app.state.api_keys.verify(x_api_key)
+        if key is None:
+            raise HTTPException(status_code=401, detail="INVALID_API_KEY")
+        return key
+
+    def require_scope(scope: str):
+        async def dependency(key=Depends(verify_api_key)):
+            if scope not in key["scopes"]:
+                raise HTTPException(status_code=403, detail="INSUFFICIENT_SCOPE")
+            return key
+        return dependency
+
+    @app.get("/v1/protected/ping")
+    async def protected_ping(_key=Depends(require_scope("query"))):
+        return {"status": "ok"}
+
+    @app.get("/v1/protected/admin")
+    async def protected_admin(_key=Depends(require_scope("admin"))):
+        return {"status": "ok"}
+
+    @app.post("/webhooks/line")
+    async def line_webhook(request: Request, background_tasks: BackgroundTasks):
+        secret = os.getenv("LINE_CHANNEL_SECRET")
+        signature = request.headers.get("X-Line-Signature")
+        body = await request.body()
+        if not secret or not signature:
+            return JSONResponse(status_code=401, content={"error": "INVALID_LINE_SIGNATURE"})
+        expected = base64.b64encode(
+            hmac.digest(secret.encode("utf-8"), body, "sha256")
+        ).decode("ascii")
+        if not hmac.compare_digest(expected, signature):
+            return JSONResponse(status_code=401, content={"error": "INVALID_LINE_SIGNATURE"})
+        try:
+            payload = json.loads(body)
+            if not isinstance(payload, dict) or not isinstance(payload.get("events", []), list):
+                raise ValueError("Invalid LINE event payload")
+            jobs = await app.state.line_webhook.enqueue(payload)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return JSONResponse(status_code=400, content={"error": "INVALID_PAYLOAD"})
+        except ValueError:
+            return JSONResponse(status_code=400, content={"error": "LINE_DESTINATION_NOT_MAPPED"})
+        for job in jobs:
+            if job["created"]:
+                background_tasks.add_task(app.state.line_webhook.process, job)
+        return {"accepted": True, "jobs": [
+            {"job_id": job["job_id"], "status": job["status"]} for job in jobs
+        ]}
+
+    @app.get("/v1/tenants/{tenant_id}/line-jobs/{job_id}")
+    async def get_line_job(tenant_id: str, job_id: str):
+        try:
+            job = await app.state.line_webhook.get_job(tenant_id, str(UUID(job_id)))
+        except ValueError:
+            job = None
+        if job is None:
+            return JSONResponse(status_code=404, content={"error": "LINE_JOB_NOT_FOUND"})
+        return job
 
     @app.post("/v1/query")
     async def query(request: QueryRequest):

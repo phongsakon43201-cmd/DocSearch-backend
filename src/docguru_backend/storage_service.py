@@ -283,5 +283,6 @@ def migration_sql() -> str:
         for filename in (
             "001_storage_versioning_quota.sql",
             "002_query_metering_chat_history.sql",
+            "003_line_webhook_api_keys.sql",
         )
     )
