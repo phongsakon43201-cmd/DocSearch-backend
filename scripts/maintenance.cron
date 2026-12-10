@@ -1,0 +1,9 @@
+# Install with: crontab maintenance.cron (edit paths for the operator's deployment).
+# The backup script runs configured quiesce/resume hooks around each paired snapshot.
+0 1 * * * cd /opt/docguru && scripts/backup_restore.sh backup >> /var/log/docguru-backup.log 2>&1
+10 1 * * 0 cd /opt/docguru && scripts/backup_restore.sh weekly >> /var/log/docguru-backup.log 2>&1
+# Daily at 02:15 local time: cleanup is preview-only unless --apply is set.
+15 2 * * * cd /opt/docguru && .venv/bin/python scripts/run_maintenance.py --job cleanup --apply >> /var/log/docguru-maintenance.log 2>&1
+# Weekly Sunday at 03:00: request Qdrant optimization and audit latest indexed points.
+0 3 * * 0 cd /opt/docguru && .venv/bin/python scripts/run_maintenance.py --job optimize --apply >> /var/log/docguru-maintenance.log 2>&1
+10 3 * * 0 cd /opt/docguru && .venv/bin/python scripts/run_maintenance.py --job drift-audit >> /var/log/docguru-maintenance.log 2>&1

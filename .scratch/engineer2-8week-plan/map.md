@@ -2,7 +2,7 @@
 
 ## Destination
 
-Complete the eight Engineer 2 Backend & Infra milestones documented in `README_ENGINEER2.md` and `ENGINEER2_AGENT_PLAYBOOK.md`; Weeks 1–7 are completed and Week 8 is open.
+Complete the eight Engineer 2 Backend & Infra milestones documented in `README_ENGINEER2.md` and `ENGINEER2_AGENT_PLAYBOOK.md`; Weeks 1–8 are completed.
 
 ## Notes
 
@@ -21,10 +21,15 @@ Complete the eight Engineer 2 Backend & Infra milestones documented in `README_E
 - [Week 5: LINE webhook, receipt deduplication, and API keys](issues/05-week5-line-webhook-api-keys.md): raw-body HMAC-SHA256 verification, PostgreSQL LINE destination tenant mapping, tenant-scoped event/message deduplication, immediate acknowledgement with BackgroundTasks processing, SHA-256 media identity, inspector/fetcher Protocol seams, job status, and scoped API key CRUD completed. Evidence: full suite 38 passed in 41.87s against PostgreSQL 17 and Qdrant; all four starter-kit `--mock` commands exited 0 with `PYTHONIOENCODING=utf-8`; no AGPL/Dify additions. A host-wide license scan found pre-existing global PyMuPDF (AGPL-3.0-or-commercial), absent from `requirements.txt` and unused in Week 5.
 - [Week 6: MCP, Valkey rate limiting, load testing, and clients](issues/06-week6-mcp-ratelimit-loadtest.md): HTTP and JSON-RPC MCP require query scope, enforce key tenant equality, return standard MCP CallToolResult values, and call QueryService/RoleAccessFilter; Valkey 8 Lua sliding-window limiting falls back to an in-memory window; `.md`, `.html`, and `.htm` are supported; Voicebot, Event Stream, and PitchSmith clients and a seeded-document load harness were added. Evidence: **51 passed in 79.41s**; Valkey 8 healthy; `.venv` license audit `scanned=39 flagged=[]`; four UTF-8 starter-kit mocks passed. Load p50/p95/p99 at c=10: 166.156/175.623/175.948 ms, c=25: 237.668/268.048/272.677 ms, c=50: 461.772/539.537/565.868 ms; error rate 0% at all levels. End-to-end p95 remains above 200 ms at c=25 and c=50 in the final run after reducing measured database serialization points; repeated local results vary, and the c=50 bottleneck remains a follow-up.
 - [Week 7: Live Eval 4/5 RBAC and performance/cost evaluation](issues/07-week7-live-evaluation-pageindex.md): Eval #4 (37/37 blocked, 0 leaks) and Eval #5 latency (c=1 p95 37.270 ms, c=10 p95 127.221 ms) passed; Option 1 accepted the verified 87.5% vector payload reduction (`81.92 MB -> 10.24 MB`) plus 45.00% live `VmRSS` reduction at 20,000-vector local dev scale (~130 MB fixed Qdrant/HNSW overhead amortizes out at production scale on DGX Spark). See the [report](../../docs/reports/eval4_eval5_report.md) and [primary outputs](../../results/).
+- [Week 8: DGX Spark air-gapped bundle and maintenance](issues/08-week8-dgx-spark-airgapped.md): bundle tooling, Compose profiles, paired PostgreSQL/Qdrant backups, 30-day orphan-index cleanup, weekly optimization/drift audit, installer wizard, and contract handoff are implemented. The core bundle omits the AMD64 PaddleOCR-VL image by default; an ARM64 image can be staged and included explicitly. See [ADR 0003](../../docs/adr/0003-airgapped-bundle-backup-and-maintenance.md) and [.scratch/week8-dgx-spark-airgapped/spec.md](../week8-dgx-spark-airgapped/spec.md).
+  - [Ticket 01](../week8-dgx-spark-airgapped/issues/01-bundle.md): Package versioned offline artifacts; checksums expose edits and missing files.
+  - [Ticket 02](../week8-dgx-spark-airgapped/issues/02-production-stack.md): Pin production services and opt-in GPU/OCR profiles while retaining the Windows override.
+  - [Ticket 03](../week8-dgx-spark-airgapped/issues/03-maintenance.md): Preview cleanup, preserve relational history, optimize Qdrant, and audit drift.
+  - [Ticket 04](../week8-dgx-spark-airgapped/issues/04-operator-handoff.md): Gate installation, verify paired backups, and index the frozen integration seams.
 
 ## Not yet specified
 
-- Week 8 air-gapped bundle layout, operational policies, and maintenance cadence.
+- None for the eight Engineer 2 milestones.
 
 ## Out of scope
 

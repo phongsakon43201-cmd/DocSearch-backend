@@ -47,3 +47,23 @@ _Avoid_: Compression mode
 **RouteAffinity**:
 A preference for sending related searches to the same serving route so they can share locality.
 _Avoid_: Sticky session
+
+**AirGappedBundle**:
+A deployable set of application images, model weights, configuration, and operator scripts that can be installed without network access.
+_Avoid_: Offline package
+
+**ChecksumManifest**:
+A list of bundle files and their SHA-256 digests used to detect missing or changed content.
+_Avoid_: Hash list
+
+**MaintenanceJob**:
+A scheduled operation that preserves the health and consistency of stored documents and searchable data.
+_Avoid_: Housekeeping task
+
+**OrphanDocument**:
+A soft-deleted **Document** whose retained search points have reached the cleanup age and are eligible for removal from the **VectorCollection**.
+_Avoid_: Stale file
+
+**DriftAudit**:
+A periodic comparison of active document indexing state and the configured search contract to identify missing points, unexpected points, or schema drift.
+_Avoid_: Re-ranking audit

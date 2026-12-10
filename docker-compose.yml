@@ -1,115 +1,153 @@
-# DocSearch / DocGuru — Engineer 2 Production & On-Premise Docker Compose
-# Qdrant v1.19+ (with Resource Quotas / Memory Limits) + Docling Serve + vLLM (LLM & Embedding)
-#
-# Usage:
-#   docker compose up -d qdrant docling-serve
-#   docker compose --profile gpu up -d
-
+# DGX Spark production stack. Use docker-compose.local.yml as a local override.
 services:
   qdrant:
-    # Use Qdrant v1.19+ for /points/query, TurboQuant/Turbo4, prefix index, and Resource Quotas
-    image: qdrant/qdrant:latest
+    image: qdrant/qdrant:v1.20.3
     container_name: docsearch-qdrant
     restart: unless-stopped
-    ports:
-      - "6333:6333"   # REST API & Dashboard
-      - "6334:6334"   # gRPC API
-    volumes:
-      - qdrant_storage:/qdrant/storage
+    ports: ["6333:6333", "6334:6334"]
+    # Place Docker's data-root on the DGX NVMe; the named volume preserves the local Windows volume.
+    volumes: [qdrant_storage:/qdrant/storage]
     environment:
       QDRANT__SERVICE__GRPC_PORT: 6334
       QDRANT__SERVICE__MAX_REQUEST_SIZE_MB: 64
       QDRANT__STORAGE__PERFORMANCE__MAX_OPTIMIZATION_THREADS: 4
-      # Keep cold originals memory-mapped on NVMe disk to prevent RAM exhaustion
       QDRANT__STORAGE__OPTIMIZERS__MEMMAP_THRESHOLD_KB: 20000
     deploy:
       resources:
         limits:
-          memory: 16G   # Hard memory quota to protect DGX Spark / On-Prem host from OOM
-    networks:
-      - docsearch-net
+          memory: 16G
+    networks: [docsearch-net]
+
+  postgres:
+    image: postgres:17-alpine
+    container_name: docsearch-postgres
+    restart: unless-stopped
+    ports: ["5432:5432"]
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-docguru}
+      POSTGRES_USER: ${POSTGRES_USER:-docguru}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me}
+    volumes: [postgres_data:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    networks: [docsearch-net]
+
+  valkey:
+    image: valkey/valkey:8-alpine
+    container_name: docsearch-valkey
+    restart: unless-stopped
+    ports: ["6379:6379"]
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    networks: [docsearch-net]
 
   docling-serve:
-    image: ghcr.io/docling-project/docling-serve:latest
+    image: ghcr.io/docling-project/docling-serve:v1.41.0
     container_name: docsearch-docling
     restart: unless-stopped
-    ports:
-      - "5001:5001"
+    ports: ["5001:5001"]
     environment:
       DOCLING_SERVE_ENABLE_UI: "true"
       DOCLING_SERVE_MAX_SYNC_WAIT: "600"
       DOCLING_NUM_THREADS: "8"
-    volumes:
-      - docling_cache:/root/.cache
+    volumes: [docling_cache:/root/.cache]
     deploy:
       resources:
         limits:
           memory: 12G
         reservations:
-          devices:
-            - driver: nvidia
-              count: all
-              capabilities: [gpu]
-    networks:
-      - docsearch-net
+          devices: [{driver: nvidia, count: all, capabilities: [gpu]}]
+    networks: [docsearch-net]
 
   vllm-llm:
-    image: vllm/vllm-openai:latest
+    image: vllm/vllm-openai:v0.34.0
     container_name: docsearch-vllm-llm
-    profiles: ["gpu"]
+    profiles: [gpu]
     restart: unless-stopped
-    ports:
-      - "8000:8000"
+    ports: ["8000:8000"]
     environment:
-      HF_TOKEN: "${HF_TOKEN:-}"
-    volumes:
-      - hf_cache:/root/.cache/huggingface
-    command: >
-      --model Qwen/Qwen3-30B-A3B
-      --quantization fp8
-      --max-model-len 32768
-      --gpu-memory-utilization 0.30
-      --served-model-name qwen3-30b-a3b
+      HF_TOKEN: ${HF_TOKEN:-}
+    volumes: ["./../models:/models:ro"]
+    command: ["--model", "${LLM_MODEL:-/models/typhoon2.5-qwen3-30b-a3b}", "--quantization", "fp8", "--max-model-len", "32768", "--gpu-memory-utilization", "0.30", "--served-model-name", "typhoon2.5-qwen3-30b-a3b"]
     deploy:
       resources:
         reservations:
-          devices:
-            - driver: nvidia
-              count: all
-              capabilities: [gpu]
-    networks:
-      - docsearch-net
+          devices: [{driver: nvidia, count: all, capabilities: [gpu]}]
+    networks: [docsearch-net]
 
   vllm-embedding:
-    image: vllm/vllm-openai:latest
+    image: vllm/vllm-openai:v0.34.0
     container_name: docsearch-vllm-embedding
-    profiles: ["gpu"]
+    profiles: [gpu]
     restart: unless-stopped
-    ports:
-      - "8001:8000"
+    ports: ["8001:8000"]
     environment:
-      HF_TOKEN: "${HF_TOKEN:-}"
-    volumes:
-      - hf_cache:/root/.cache/huggingface
-    command: >
-      --model BAAI/bge-m3
-      --task embed
-      --gpu-memory-utilization 0.12
-      --served-model-name bge-m3
+      HF_TOKEN: ${HF_TOKEN:-}
+    volumes: ["./../models:/models:ro"]
+    command: ["--model", "${EMBEDDING_MODEL:-/models/bge-m3}", "--runner", "pooling", "--convert", "embed", "--gpu-memory-utilization", "0.12", "--served-model-name", "bge-m3"]
     deploy:
       resources:
         reservations:
-          devices:
-            - driver: nvidia
-              count: all
-              capabilities: [gpu]
-    networks:
-      - docsearch-net
+          devices: [{driver: nvidia, count: all, capabilities: [gpu]}]
+    networks: [docsearch-net]
+
+  # Combined vLLM utilization with PaddleOCR is 0.66 of 128 GB unified memory.
+  vllm-typhoon-ocr:
+    image: vllm/vllm-openai:v0.34.0
+    container_name: docsearch-vllm-typhoon-ocr
+    profiles: [ocr]
+    restart: unless-stopped
+    ports: ["8002:8000"]
+    environment:
+      HF_TOKEN: ${HF_TOKEN:-}
+    volumes: ["./../models:/models:ro"]
+    command: ["--model", "${TYPHOON_OCR_MODEL:-/models/typhoon-ocr}", "--gpu-memory-utilization", "0.08", "--served-model-name", "typhoon-ocr"]
+    deploy:
+      resources:
+        reservations:
+          devices: [{driver: nvidia, count: all, capabilities: [gpu]}]
+    networks: [docsearch-net]
+
+  paddleocr-vl-server:
+    image: ccr-2vdh3abv-pub.cnc.bj.baidubce.com/paddlepaddle/paddleocr-genai-vllm-server:latest-nvidia-gpu-sm120-offline
+    container_name: docsearch-paddleocr-vl
+    profiles: [ocr]
+    restart: unless-stopped
+    ports: ["8080:8118"]
+    volumes: ["./paddleocr_vllm.yml:/tmp/paddleocr_vllm.yml:ro"]
+    command: ["paddleocr", "genai_server", "--model_name", "PaddleOCR-VL-1.8-0.9B", "--host", "0.0.0.0", "--port", "8118", "--backend", "vllm", "--backend_config", "/tmp/paddleocr_vllm.yml"]
+    deploy:
+      resources:
+        reservations:
+          devices: [{driver: nvidia, count: all, capabilities: [gpu]}]
+    networks: [docsearch-net]
+
+  vllm-openthai-ocr:
+    image: vllm/vllm-openai:v0.34.0
+    container_name: docsearch-vllm-openthai-ocr
+    profiles: [ocr]
+    restart: unless-stopped
+    ports: ["8003:8000"]
+    environment:
+      HF_TOKEN: ${HF_TOKEN:-}
+    volumes: ["./../models:/models:ro"]
+    command: ["--model", "/models/OpenThai2.2-OCR-Markdown-20261127", "--trust-remote-code", "--gpu-memory-utilization", "0.06", "--max-model-len", "8192", "--served-model-name", "openthai-ocr-markdown"]
+    deploy:
+      resources:
+        reservations:
+          devices: [{driver: nvidia, count: all, capabilities: [gpu]}]
+    networks: [docsearch-net]
 
 volumes:
   qdrant_storage:
+  postgres_data:
   docling_cache:
-  hf_cache:
 
 networks:
   docsearch-net:

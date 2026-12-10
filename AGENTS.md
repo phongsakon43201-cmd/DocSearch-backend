@@ -4,7 +4,7 @@ This repository contains the DocSearch Engineer 2 backend and infrastructure sta
 
 ## Strict Commercial License Policy
 
-- Core production dependencies and tools must use MIT or Apache 2.0 licenses. BSD-licensed dependencies are allowed where listed by the approved starter-kit dependencies.
+- Core production dependencies and tools may use MIT, Apache 2.0, BSD, or the OSI-approved permissive PostgreSQL License. OpenMDW-1.1 is approved for the designated OpenThai OCR model. BSD-licensed dependencies remain subject to the approved starter-kit dependencies.
 - `pypff` (`libpff-python`) may be used only as an unmodified, external LGPL library. Do not fork, patch, or incorporate its source into this project.
 - Never introduce AGPL tools, including MinerU, PyMuPDF, and Marker, or Dify into the production stack.
 
