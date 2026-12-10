@@ -8,7 +8,7 @@ import asyncpg
 
 from docguru_backend.qdrant_store import QdrantStore
 
-SUPPORTED_EXTENSIONS = frozenset({".txt", ".docx", ".csv", ".xlsx", ".pdf", ".pst"})
+SUPPORTED_EXTENSIONS = frozenset({".txt", ".docx", ".csv", ".xlsx", ".pdf", ".pst", ".md", ".html", ".htm"})
 MAX_UPLOAD_BYTES = 100 * 1024 * 1024
 
 

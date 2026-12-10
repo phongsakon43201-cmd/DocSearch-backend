@@ -84,14 +84,22 @@ class ApiKeyService:
             return None
         key_hash = hashlib.sha256(plaintext.encode("utf-8")).hexdigest()
         async with self._pool.acquire() as connection:
-            async with connection.transaction():
-                row = await connection.fetchrow(
+            row = await connection.fetchrow(
+                """SELECT key_id, tenant_id, scopes, revoked_at,
+                          (last_used_at IS NULL OR last_used_at < now() - interval '1 minute') AS needs_touch
+                   FROM api_keys WHERE key_hash=$1""",
+                key_hash,
+            )
+            if row is None or row["revoked_at"] is not None:
+                return None
+            if row["needs_touch"]:
+                await connection.execute(
                     """UPDATE api_keys SET last_used_at=now()
-                       WHERE key_hash=$1 AND revoked_at IS NULL
-                       RETURNING key_id, tenant_id, scopes""",
-                    key_hash,
+                       WHERE key_id=$1 AND revoked_at IS NULL
+                         AND (last_used_at IS NULL OR last_used_at < now() - interval '1 minute')""",
+                    row["key_id"],
                 )
-        return {**dict(row), "key_id": str(row["key_id"])} if row else None
+        return {"key_id": str(row["key_id"]), "tenant_id": row["tenant_id"], "scopes": row["scopes"]}
 
 
 def _parse_key_id(key_id: str) -> UUID:

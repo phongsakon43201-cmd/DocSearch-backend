@@ -8,3 +8,4 @@ pytest
 asyncpg
 python-multipart
 pytest-asyncio
+redis>=5.0

@@ -34,7 +34,7 @@ class QueryService:
 
     async def query(self, *, tenant_id, question, user_id=None, session_id=None,
                     user_roles=(), file_path_prefix=None, limit=10):
-        await self._precheck_quota(tenant_id)
+        quota = await self._precheck_quota(tenant_id)
         if self._qdrant is None:
             raise RuntimeError("Qdrant query adapter is not configured")
         if self._qdrant.embedder is None:
@@ -75,7 +75,7 @@ class QueryService:
         await self._debit_and_log(
             tenant_id=tenant_id, user_id=user_id, session_id=session_id,
             question=question, answer=answer, abstained=abstained,
-            top_score=top_score, threshold=self._reranker.threshold,
+            top_score=top_score, threshold=self._reranker.threshold, quota=quota,
         )
         return {
             "answer": answer,
@@ -97,11 +97,24 @@ class QueryService:
         if (quota["plan_type"] == "cloud" and quota["query_limit_monthly"] is not None
                 and used >= quota["query_limit_monthly"]):
             raise QueryQuotaExceeded
+        return dict(quota)
 
     async def _debit_and_log(self, *, tenant_id, user_id, session_id, question,
-                             answer, abstained, top_score, threshold):
+                             answer, abstained, top_score, threshold, quota):
         async with self._pool.acquire() as connection:
             async with connection.transaction():
+                if quota["plan_type"] == "on_premise":
+                    row = await connection.fetchrow(
+                        """INSERT INTO chat_history
+                           (tenant_id,user_id,session_id,question,answer,abstained,top_score,threshold)
+                           SELECT $1,$2,$3,$4,$5,$6,$7,$8
+                           WHERE EXISTS (SELECT 1 FROM tenant_quotas
+                                         WHERE tenant_id=$1 AND plan_type='on_premise')
+                           RETURNING id""",
+                        tenant_id, user_id, session_id, question, answer, abstained, top_score, threshold,
+                    )
+                    if row is not None:
+                        return
                 quota = await connection.fetchrow(
                     "SELECT plan_type, query_limit_monthly, queries_used_month, query_month, date_trunc('month', now())::date AS current_month FROM tenant_quotas WHERE tenant_id=$1 FOR UPDATE",
                     tenant_id,

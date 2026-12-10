@@ -17,6 +17,7 @@ from fastapi import (
 )
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import Response
 from typing import Annotated
 from uuid import UUID
 
@@ -44,6 +45,9 @@ from docguru_backend.line_webhook_service import (
     HttpxLineContentFetcher, LineContentFetcher, LineWebhookService,
     ReceiptInspectorAdapter, StubReceiptInspectorAdapter,
 )
+from docguru_backend.rate_limiter import RateLimiter
+from docguru_backend.mcp_server import call_tool as call_mcp_tool, list_tools as list_mcp_tools
+from redis.asyncio import Redis
 
 
 class TenantRequest(BaseModel):
@@ -74,9 +78,11 @@ def create_app(
     rerank_threshold: float = 0.01,
     line_content_fetcher: LineContentFetcher | None = None,
     receipt_inspector: ReceiptInspectorAdapter | None = None,
+    rate_limiter: RateLimiter | None = None,
 ) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        app.state.owned_valkey = None
         pool = await asyncpg.create_pool(database_url, min_size=1, max_size=10)
         try:
             async with pool.acquire() as connection:
@@ -89,6 +95,16 @@ def create_app(
                 pool, qdrant_store, reranker=RerankClient(rerank_threshold)
             )
             app.state.api_keys = ApiKeyService(pool)
+            if rate_limiter is None:
+                valkey = Redis.from_url(
+                    os.getenv("VALKEY_URL", "redis://localhost:6379/0"),
+                    socket_timeout=1.0, socket_connect_timeout=1.0,
+                )
+                app.state.rate_limiter = RateLimiter(valkey)
+                app.state.owned_valkey = valkey
+            else:
+                app.state.rate_limiter = rate_limiter
+                app.state.owned_valkey = None
             app.state.line_webhook = LineWebhookService(
                 pool,
                 line_content_fetcher or HttpxLineContentFetcher(),
@@ -96,6 +112,8 @@ def create_app(
             )
             yield
         finally:
+            if app.state.owned_valkey is not None:
+                await app.state.owned_valkey.aclose()
             await pool.close()
 
     app = FastAPI(title="DocGuru Storage API", lifespan=lifespan)
@@ -186,7 +204,7 @@ def create_app(
         except ApiKeyNotFound:
             return JSONResponse(status_code=404, content={"error": "API_KEY_NOT_FOUND"})
 
-    async def verify_api_key(x_api_key: Annotated[str | None, Header()] = None):
+    async def lookup_api_key(x_api_key: str | None):
         if not x_api_key:
             raise HTTPException(status_code=401, detail="INVALID_API_KEY")
         key = await app.state.api_keys.verify(x_api_key)
@@ -194,12 +212,122 @@ def create_app(
             raise HTTPException(status_code=401, detail="INVALID_API_KEY")
         return key
 
+    async def verify_api_key(x_api_key: Annotated[str | None, Header()] = None):
+        return await lookup_api_key(x_api_key)
+
     def require_scope(scope: str):
         async def dependency(key=Depends(verify_api_key)):
             if scope not in key["scopes"]:
                 raise HTTPException(status_code=403, detail="INSUFFICIENT_SCOPE")
             return key
         return dependency
+
+    def set_rate_headers(response: Response, decision) -> None:
+        response.headers["X-RateLimit-Limit"] = str(decision.limit)
+        response.headers["X-RateLimit-Remaining"] = str(decision.remaining)
+        response.headers["X-RateLimit-Reset"] = str(decision.reset_after)
+        if decision.backend == "memory-fallback":
+            response.headers["X-RateLimit-Backend"] = "memory-fallback"
+
+    async def authenticate_query_key(x_api_key: str | None):
+        key = await lookup_api_key(x_api_key)
+        if "query" not in key["scopes"]:
+            raise HTTPException(status_code=403, detail="INSUFFICIENT_SCOPE")
+        return key
+
+    async def apply_query_rate_limit(key, response: Response):
+        decision = await app.state.rate_limiter.allow(key["key_id"])
+        set_rate_headers(response, decision)
+        if not decision.allowed:
+            raise HTTPException(
+                status_code=429, detail="RATE_LIMIT_EXCEEDED",
+                headers={
+                    "X-RateLimit-Limit": str(decision.limit),
+                    "X-RateLimit-Remaining": str(decision.remaining),
+                    "X-RateLimit-Reset": str(decision.reset_after),
+                    "Retry-After": str(decision.reset_after),
+                    **({"X-RateLimit-Backend": decision.backend} if decision.backend == "memory-fallback" else {}),
+                },
+            )
+        return key
+
+    async def enforce_query_key_tenant(key, tenant_id: str, response: Response):
+        if key["tenant_id"] != tenant_id:
+            raise HTTPException(status_code=403, detail="TENANT_MISMATCH")
+        return await apply_query_rate_limit(key, response)
+
+    async def authorize_query_key(x_api_key: str | None, tenant_id: str, response: Response):
+        key = await authenticate_query_key(x_api_key)
+        return await enforce_query_key_tenant(key, tenant_id, response)
+
+    async def execute_mcp_tool(name: str, arguments: dict):
+        try:
+            return await call_mcp_tool(app.state.query, name, arguments)
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+        except QueryTenantNotFound as error:
+            raise HTTPException(status_code=404, detail="TENANT_NOT_FOUND") from error
+        except QueryQuotaExceeded as error:
+            raise HTTPException(status_code=429, detail="QUERY_QUOTA_EXCEEDED") from error
+
+    @app.get("/mcp/tools")
+    async def mcp_tools(tenant_id: str, response: Response, x_api_key: Annotated[str | None, Header()] = None):
+        await authorize_query_key(x_api_key, tenant_id, response)
+        return list_mcp_tools()
+
+    @app.post("/mcp/tools/call")
+    async def mcp_tool_call(request: Request, response: Response, x_api_key: Annotated[str | None, Header()] = None):
+        payload = await request.json()
+        arguments = payload.get("arguments") if isinstance(payload, dict) else None
+        await authorize_query_key(x_api_key, arguments.get("tenant_id", "") if isinstance(arguments, dict) else "", response)
+        if not isinstance(arguments, dict):
+            raise HTTPException(status_code=400, detail="INVALID_ARGUMENTS")
+        return await execute_mcp_tool(payload.get("name", ""), arguments)
+
+    @app.post("/mcp")
+    async def mcp_json_rpc(request: Request, response: Response, x_api_key: Annotated[str | None, Header()] = None):
+        key = await authenticate_query_key(x_api_key)
+        try:
+            payload = await request.json()
+        except (ValueError, UnicodeDecodeError):
+            return {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}}
+        if not isinstance(payload, dict) or payload.get("jsonrpc") != "2.0" or "id" not in payload:
+            request_id = payload.get("id") if isinstance(payload, dict) else None
+            return {"jsonrpc": "2.0", "id": request_id, "error": {"code": -32600, "message": "Invalid Request"}}
+        method = payload.get("method")
+        params = payload.get("params") or {}
+        if not isinstance(params, dict):
+            return {"jsonrpc": "2.0", "id": payload["id"], "error": {"code": -32602, "message": "Invalid params"}}
+        arguments = params.get("arguments")
+        if method == "tools/call":
+            if not isinstance(arguments, dict):
+                return {"jsonrpc": "2.0", "id": payload["id"], "error": {"code": -32602, "message": "Invalid params"}}
+            tenant_id = arguments.get("tenant_id", "")
+            if params.get("tenant_id") is not None and params["tenant_id"] != tenant_id:
+                raise HTTPException(status_code=403, detail="TENANT_MISMATCH")
+        else:
+            if method not in {"tools/list", "tools/call"}:
+                if params.get("tenant_id") is not None:
+                    await enforce_query_key_tenant(key, params["tenant_id"], response)
+                else:
+                    await apply_query_rate_limit(key, response)
+                return {"jsonrpc": "2.0", "id": payload["id"], "error": {"code": -32601, "message": "Method not found"}}
+            tenant_id = params.get("tenant_id", "")
+        await enforce_query_key_tenant(key, tenant_id, response)
+        if method == "tools/list":
+            result = list_mcp_tools()
+        elif method == "tools/call":
+            try:
+                result = await call_mcp_tool(app.state.query, params.get("name", ""), arguments)
+            except ValueError as error:
+                code = -32601 if str(error) == "UNKNOWN_TOOL" else -32602
+                message = "Method not found" if code == -32601 else "Invalid params"
+                return {"jsonrpc": "2.0", "id": payload["id"], "error": {"code": code, "message": message}}
+            except QueryTenantNotFound:
+                return {"jsonrpc": "2.0", "id": payload["id"], "error": {"code": -32000, "message": "Tenant not found"}}
+            except QueryQuotaExceeded:
+                return {"jsonrpc": "2.0", "id": payload["id"], "error": {"code": -32000, "message": "Query quota exceeded"}}
+        return {"jsonrpc": "2.0", "id": payload["id"], "result": result}
 
     @app.get("/v1/protected/ping")
     async def protected_ping(_key=Depends(require_scope("query"))):
@@ -248,7 +376,9 @@ def create_app(
         return job
 
     @app.post("/v1/query")
-    async def query(request: QueryRequest):
+    async def query(request: QueryRequest, response: Response, x_api_key: Annotated[str | None, Header()] = None):
+        if x_api_key:
+            await authorize_query_key(x_api_key, request.tenant_id, response)
         try:
             result = await app.state.query.query(
                 tenant_id=request.tenant_id,
