@@ -1,7 +1,7 @@
 ﻿# Week 8: Air-gapped DGX Spark bundle and maintenance worker
 
 Type: task
-Status: blocked
+Status: open
 Blocked by: 07
 
 ## Scope
