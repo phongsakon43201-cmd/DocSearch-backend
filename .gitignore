@@ -1,0 +1,7 @@
+﻿.venv/
+__pycache__/
+tmp_pst/
+pst_out/
+.env
+qdrant_storage/
+*.pyc

@@ -1,0 +1,32 @@
+﻿# Engineer 2 — Eight-Week Wayfinder Map
+
+## Destination
+
+Complete the eight Engineer 2 Backend & Infra milestones documented in `README_ENGINEER2.md` and `ENGINEER2_AGENT_PLAYBOOK.md`, with Week 1 setup and verification recorded as the current focus and later weeks left available for follow-on work.
+
+## Notes
+
+- Source of scope: `README_ENGINEER2.md` and `ENGINEER2_AGENT_PLAYBOOK.md`.
+- Follow the repository's strict commercial license policy in `AGENTS.md`.
+- Local Windows uses `docker-compose.local.yml` with CPU-only Qdrant capped at 4G; the DGX Spark base `docker-compose.yml` retains Qdrant's 16G limit and GPU services.
+- Work the milestone tickets in order unless their dependency edges are deliberately revised.
+
+## Decisions so far
+
+- [Week 1: License, infrastructure, and PST extraction](issues/01-week1-license-infra-pst.md): Python dependencies and license audit, local CPU-only Qdrant, and all mock/import checks completed; Qdrant v1.20.3 returned readyz 200 and pypff imported successfully.
+
+## Not yet specified
+
+- Week 2 implementation decisions for PostgreSQL schema and atomic storage/quota behavior.
+- Week 3 Qdrant quantization and memory-tier choices.
+- Week 4 query pipeline edge cases and API behavior.
+- Week 5 LINE webhook/OCR and API-key security details.
+- Week 6 MCP schema, Redis rate-limit behavior, and load-test details.
+- Week 7 live environment credentials/endpoints and evaluation datasets.
+- Week 8 air-gapped bundle layout, operational policies, and maintenance cadence.
+
+## Out of scope
+
+- Introducing AGPL tools (including MinerU, PyMuPDF, or Marker) or Dify into the production stack.
+- Modifying or embedding the source of the external LGPL `libpff-python` library.
+
