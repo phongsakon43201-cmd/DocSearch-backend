@@ -1,0 +1,7 @@
+﻿# Atomic quota accounting and per-document content deduplication
+
+Storage quota measures the size of each tenant's active documents. Replacing a document changes usage by the difference between the new and prior active version sizes, while removing a document immediately returns its active size; historical versions remain available without consuming active-version quota. Each upload records its quota delta and each removal records its refund as a StorageTransaction.
+
+An unchanged-content upload is recognized only for the same tenant and file identifier by comparing its SHA-256 ContentHash with the current active version. A previously soft-deleted document is not eligible for that skip: its next upload advances the version and is charged as newly active content. This avoids treating inactive content as a free active copy.
+
+Quota-changing operations use one PostgreSQL transaction and acquire locks in a deterministic order: TenantQuota first with `SELECT ... FOR UPDATE`, then the matching Document. A conditional soft-delete (`WHERE is_deleted = FALSE RETURNING size_bytes`) makes only one concurrent delete eligible to refund; the refund ledger record and `GREATEST(0, storage_used_bytes - refunded_bytes)` update commit atomically. Quota-first ordering serializes writes for one tenant and prevents upload/delete lock inversion; alternatives that lock documents first risk deadlocks and double-refunds.

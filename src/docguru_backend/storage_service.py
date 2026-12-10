@@ -1,0 +1,231 @@
+﻿from __future__ import annotations
+
+import hashlib
+from pathlib import Path
+
+import asyncpg
+
+SUPPORTED_EXTENSIONS = frozenset({".txt", ".docx", ".csv", ".xlsx", ".pdf", ".pst"})
+MAX_UPLOAD_BYTES = 100 * 1024 * 1024
+
+
+class TenantNotFound(Exception):
+    pass
+
+
+class DocumentNotFound(Exception):
+    pass
+
+
+class QuotaExceeded(Exception):
+    pass
+
+
+class InvalidTenant(Exception):
+    pass
+
+
+class StorageService:
+    """Own document lifecycle, active quota accounting, and version history."""
+
+    def __init__(self, pool: asyncpg.Pool):
+        self._pool = pool
+
+    async def create_tenant(self, tenant_id: str, storage_limit_bytes: int) -> dict:
+        if not tenant_id.strip() or storage_limit_bytes < 0:
+            raise InvalidTenant
+        async with self._pool.acquire() as connection:
+            try:
+                row = await connection.fetchrow(
+                    """INSERT INTO tenant_quotas (tenant_id, storage_limit_bytes)
+                       VALUES ($1, $2)
+                       RETURNING tenant_id, storage_limit_bytes, storage_used_bytes""",
+                    tenant_id,
+                    storage_limit_bytes,
+                )
+            except asyncpg.UniqueViolationError as error:
+                raise InvalidTenant from error
+        return dict(row)
+
+    async def upload_document(
+        self, tenant_id: str, file_id: str, filename: str, content: bytes
+    ) -> dict:
+        extension = Path(filename).suffix.lower()
+        if extension not in SUPPORTED_EXTENSIONS:
+            raise ValueError("UNSUPPORTED_FILE_TYPE")
+        if not file_id.strip() or not filename.strip():
+            raise ValueError("INVALID_DOCUMENT")
+        if len(content) > MAX_UPLOAD_BYTES:
+            raise OverflowError("UPLOAD_TOO_LARGE")
+
+        content_hash = hashlib.sha256(content).hexdigest()
+        new_size = len(content)
+        async with self._pool.acquire() as connection:
+            async with connection.transaction():
+                quota = await connection.fetchrow(
+                    """SELECT storage_limit_bytes, storage_used_bytes
+                       FROM tenant_quotas WHERE tenant_id = $1 FOR UPDATE""",
+                    tenant_id,
+                )
+                if quota is None:
+                    raise TenantNotFound
+
+                document = await connection.fetchrow(
+                    """SELECT current_version, size_bytes, content_hash, is_deleted
+                       FROM documents WHERE tenant_id = $1 AND file_id = $2 FOR UPDATE""",
+                    tenant_id,
+                    file_id,
+                )
+                if document and not document["is_deleted"] and document["content_hash"] == content_hash:
+                    return {
+                        "action": "SKIP_REEMBED",
+                        "file_id": file_id,
+                        "version": document["current_version"],
+                        "content_hash": content_hash,
+                    }
+
+                old_size = (
+                    document["size_bytes"]
+                    if document is not None and not document["is_deleted"]
+                    else 0
+                )
+                delta = new_size - old_size
+                if quota["storage_used_bytes"] + delta > quota["storage_limit_bytes"]:
+                    raise QuotaExceeded
+
+                version = document["current_version"] + 1 if document else 1
+                if document:
+                    await connection.execute(
+                        """UPDATE documents SET filename=$3, content_hash=$4,
+                           current_version=$5, size_bytes=$6, is_deleted=FALSE, updated_at=now()
+                           WHERE tenant_id=$1 AND file_id=$2""",
+                        tenant_id,
+                        file_id,
+                        filename,
+                        content_hash,
+                        version,
+                        new_size,
+                    )
+                else:
+                    await connection.execute(
+                        """INSERT INTO documents
+                           (tenant_id, file_id, filename, content_hash, current_version, size_bytes)
+                           VALUES ($1, $2, $3, $4, $5, $6)""",
+                        tenant_id,
+                        file_id,
+                        filename,
+                        content_hash,
+                        version,
+                        new_size,
+                    )
+                await connection.execute(
+                    """INSERT INTO document_versions
+                       (tenant_id, file_id, version, filename, content_hash, size_bytes)
+                       VALUES ($1, $2, $3, $4, $5, $6)""",
+                    tenant_id,
+                    file_id,
+                    version,
+                    filename,
+                    content_hash,
+                    new_size,
+                )
+                await connection.execute(
+                    """UPDATE tenant_quotas SET storage_used_bytes = storage_used_bytes + $2
+                       WHERE tenant_id = $1""",
+                    tenant_id,
+                    delta,
+                )
+                if delta:
+                    await connection.execute(
+                        """INSERT INTO storage_transactions
+                           (tenant_id, file_id, version, amount_bytes, kind)
+                           VALUES ($1, $2, $3, $4, $5)""",
+                        tenant_id,
+                        file_id,
+                        version,
+                        delta,
+                        "CHARGE" if delta > 0 else "REFUND",
+                    )
+        return {
+            "action": "EMBED_REQUIRED",
+            "file_id": file_id,
+            "version": version,
+            "delta_bytes": delta,
+            "content_hash": content_hash,
+        }
+
+    async def delete_document(self, tenant_id: str, file_id: str) -> dict:
+        async with self._pool.acquire() as connection:
+            async with connection.transaction():
+                quota = await connection.fetchrow(
+                    "SELECT tenant_id FROM tenant_quotas WHERE tenant_id=$1 FOR UPDATE",
+                    tenant_id,
+                )
+                if quota is None:
+                    raise TenantNotFound
+                document = await connection.fetchrow(
+                    """SELECT current_version FROM documents
+                       WHERE tenant_id=$1 AND file_id=$2 FOR UPDATE""",
+                    tenant_id,
+                    file_id,
+                )
+                if document is None:
+                    raise DocumentNotFound
+                deleted = await connection.fetchrow(
+                    """UPDATE documents SET is_deleted=TRUE, updated_at=now()
+                       WHERE tenant_id=$1 AND file_id=$2 AND is_deleted=FALSE
+                       RETURNING size_bytes, current_version""",
+                    tenant_id,
+                    file_id,
+                )
+                if deleted is None:
+                    return {"deleted": False, "refunded_bytes": 0}
+                refund = deleted["size_bytes"]
+                await connection.execute(
+                    """UPDATE tenant_quotas SET storage_used_bytes =
+                       GREATEST(0, storage_used_bytes - $2) WHERE tenant_id=$1""",
+                    tenant_id,
+                    refund,
+                )
+                if refund:
+                    await connection.execute(
+                        """INSERT INTO storage_transactions
+                           (tenant_id, file_id, version, amount_bytes, kind)
+                           VALUES ($1, $2, $3, $4, 'REFUND')""",
+                        tenant_id,
+                        file_id,
+                        deleted["current_version"],
+                        -refund,
+                    )
+        return {"deleted": True, "refunded_bytes": refund}
+
+    async def get_quota(self, tenant_id: str) -> dict:
+        async with self._pool.acquire() as connection:
+            quota = await connection.fetchrow(
+                """SELECT tenant_id, storage_limit_bytes, storage_used_bytes
+                   FROM tenant_quotas WHERE tenant_id=$1""",
+                tenant_id,
+            )
+            if quota is None:
+                raise TenantNotFound
+            transactions = await connection.fetch(
+                """SELECT amount_bytes, kind FROM storage_transactions
+                   WHERE tenant_id=$1 ORDER BY id""",
+                tenant_id,
+            )
+            versions = await connection.fetch(
+                """SELECT file_id, version, filename, content_hash, size_bytes
+                   FROM document_versions WHERE tenant_id=$1
+                   ORDER BY file_id, version""",
+                tenant_id,
+            )
+        return {
+            **dict(quota),
+            "transactions": [dict(row) for row in transactions],
+            "versions": [dict(row) for row in versions],
+        }
+
+
+def migration_sql() -> str:
+    migration = Path(__file__).resolve().parents[2] / "migrations" / "001_storage_versioning_quota.sql"
+    return migration.read_text(encoding="utf-8-sig")

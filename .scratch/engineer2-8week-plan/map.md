@@ -14,10 +14,10 @@ Complete the eight Engineer 2 Backend & Infra milestones documented in `README_E
 ## Decisions so far
 
 - [Week 1: License, infrastructure, and PST extraction](issues/01-week1-license-infra-pst.md): Python dependencies and license audit, local CPU-only Qdrant, and all mock/import checks completed; Qdrant v1.20.3 returned readyz 200 and pypff imported successfully.
+- [Week 2: Storage, SHA-256, versioning, and quota refund](issues/02-week2-storage-versioning-quota.md): PostgreSQL 17 storage API implemented with tenant-scoped immutable version history, active-version quota accounting, transactional ledger entries, per-document SHA-256 skip behavior, quota-first row locks, and conditional single-refund delete. Evidence: 12 PostgreSQL integration tests passed; 38-package license audit flagged none; all four starter-kit `--mock` checks passed. Decision details: [ADR 0001](../../docs/adr/0001-atomic-quota-refund-and-sha256-dedup.md).
 
 ## Not yet specified
 
-- Week 2 implementation decisions for PostgreSQL schema and atomic storage/quota behavior.
 - Week 3 Qdrant quantization and memory-tier choices.
 - Week 4 query pipeline edge cases and API behavior.
 - Week 5 LINE webhook/OCR and API-key security details.

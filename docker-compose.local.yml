@@ -4,3 +4,22 @@
       resources:
         limits:
           memory: 4G
+  postgres:
+    image: postgres:17-alpine
+    container_name: docsearch-postgres-local
+    restart: unless-stopped
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_DB: docguru
+      POSTGRES_USER: docguru
+      POSTGRES_PASSWORD: docguru_local
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U docguru -d docguru"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    deploy:
+      resources:
+        limits:
+          memory: 1G

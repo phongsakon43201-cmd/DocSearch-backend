@@ -1,7 +1,10 @@
-httpx
+﻿httpx
 fastapi
 uvicorn
 duckdb
 qdrant-client
 libpff-python
 pytest
+asyncpg
+python-multipart
+pytest-asyncio
