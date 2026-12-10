@@ -197,6 +197,20 @@ class QdrantStore:
             wait=True,
         )
 
+    def update_document_roles(self, tenant_id: str, doc_id: str,
+                              allowed_roles: Sequence[str]) -> None:
+        """Update the active document payload's access roles without re-embedding it."""
+        self.client.set_payload(
+            self.collection,
+            payload={"allowed_roles": list(allowed_roles)},
+            points=models.Filter(must=[
+                models.FieldCondition(key="tenant_id", match=models.MatchValue(value=tenant_id)),
+                models.FieldCondition(key="doc_id", match=models.MatchValue(value=doc_id)),
+                models.FieldCondition(key="is_latest", match=models.MatchValue(value=True)),
+            ]),
+            wait=True,
+        )
+
     def soft_delete(self, tenant_id: str, doc_id: str) -> None:
         self.client.set_payload(
             self.collection,

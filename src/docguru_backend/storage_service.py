@@ -67,7 +67,8 @@ class StorageService:
         return dict(row)
 
     async def upload_document(
-        self, tenant_id: str, file_id: str, filename: str, content: bytes
+        self, tenant_id: str, file_id: str, filename: str, content: bytes,
+        allowed_roles: list[str] | None = None, project_id: str | None = None,
     ) -> dict:
         extension = Path(filename).suffix.lower()
         if extension not in SUPPORTED_EXTENSIONS:
@@ -90,12 +91,16 @@ class StorageService:
                     raise TenantNotFound
 
                 document = await connection.fetchrow(
-                    """SELECT current_version, size_bytes, content_hash, is_deleted
+                    """SELECT current_version, size_bytes, content_hash, is_deleted, allowed_roles
                        FROM documents WHERE tenant_id = $1 AND file_id = $2 FOR UPDATE""",
                     tenant_id,
                     file_id,
                 )
                 if document and not document["is_deleted"] and document["content_hash"] == content_hash:
+                    await connection.execute(
+                        "UPDATE documents SET allowed_roles=$3,project_id=$4,updated_at=now() WHERE tenant_id=$1 AND file_id=$2",
+                        tenant_id, file_id, allowed_roles or ["public"], project_id,
+                    )
                     qdrant_unchanged = False
                     if self._qdrant_store is not None:
                         qdrant_unchanged = await asyncio.to_thread(
@@ -104,7 +109,13 @@ class StorageService:
                             file_id,
                             content_hash,
                         )
-                        if not qdrant_unchanged:
+                        roles = allowed_roles or ["public"]
+                        if qdrant_unchanged and document["allowed_roles"] != roles:
+                            await asyncio.to_thread(
+                                self._qdrant_store.update_document_roles,
+                                tenant_id, file_id, roles,
+                            )
+                        elif not qdrant_unchanged:
                             await asyncio.to_thread(
                                 self._qdrant_store.index_document,
                                 tenant_id=tenant_id,
@@ -113,6 +124,7 @@ class StorageService:
                                 content_hash=content_hash,
                                 content=content,
                                 filename=filename,
+                            allowed_roles=allowed_roles or ["public"],
                             )
                     return {
                         "action": "SKIP_REEMBED",
@@ -135,7 +147,8 @@ class StorageService:
                 if document:
                     await connection.execute(
                         """UPDATE documents SET filename=$3, content_hash=$4,
-                           current_version=$5, size_bytes=$6, is_deleted=FALSE, updated_at=now()
+                           current_version=$5, size_bytes=$6, allowed_roles=$7,
+                           project_id=$8, is_deleted=FALSE, updated_at=now()
                            WHERE tenant_id=$1 AND file_id=$2""",
                         tenant_id,
                         file_id,
@@ -143,18 +156,22 @@ class StorageService:
                         content_hash,
                         version,
                         new_size,
+                        allowed_roles or ["public"],
+                        project_id,
                     )
                 else:
                     await connection.execute(
                         """INSERT INTO documents
-                           (tenant_id, file_id, filename, content_hash, current_version, size_bytes)
-                           VALUES ($1, $2, $3, $4, $5, $6)""",
+                           (tenant_id, file_id, filename, content_hash, current_version, size_bytes, allowed_roles, project_id)
+                           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)""",
                         tenant_id,
                         file_id,
                         filename,
                         content_hash,
                         version,
                         new_size,
+                        allowed_roles or ["public"],
+                        project_id,
                     )
                 await connection.execute(
                     """INSERT INTO document_versions
@@ -193,6 +210,7 @@ class StorageService:
                         content_hash=content_hash,
                         content=content,
                         filename=filename,
+                        allowed_roles=allowed_roles or ["public"],
                     )
         return {
             "action": "EMBED_REQUIRED",
@@ -284,5 +302,6 @@ def migration_sql() -> str:
             "001_storage_versioning_quota.sql",
             "002_query_metering_chat_history.sql",
             "003_line_webhook_api_keys.sql",
+            "004_frontend_integration_gaps.sql",
         )
     )

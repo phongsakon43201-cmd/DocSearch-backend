@@ -18,12 +18,14 @@ from fastapi import (
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.responses import Response
+from fastapi.middleware.cors import CORSMiddleware
 from typing import Annotated
 from uuid import UUID
 
 from pydantic import BaseModel, Field
 
 from docguru_backend.qdrant_store import QdrantStore
+from docguru_backend.auth_service import hash_password, issue_token, verify_password, verify_token
 
 from docguru_backend.storage_service import (
     DocumentNotFound,
@@ -64,7 +66,58 @@ class QueryRequest(BaseModel):
     session_id: str | None = None
     user_roles: list[str] = Field(default_factory=list)
     file_path_prefix: str | None = None
-    limit: int = Field(default=10, ge=1, le=100)
+    limit: int | None = Field(default=None, ge=1, le=100)
+    project_id: str | None = None
+    system_prompt: str | None = None
+    answer_language: str | None = None
+    threshold: float | None = Field(default=None, ge=0, le=1)
+    memory_enabled: bool | None = None
+    memory_turns: int | None = Field(default=None, ge=0)
+
+
+class SignupRequest(BaseModel):
+    email: str = Field(min_length=3, max_length=320)
+    password: str = Field(min_length=8, max_length=1024)
+    tenant_id: str | None = None
+
+
+class LoginRequest(BaseModel):
+    email: str
+    password: str
+
+
+class ProjectRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=200)
+    description: str = ""
+    visibility: str = Field(default="private", pattern="^(private|shared)$")
+
+
+class ProjectPatchRequest(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=200)
+    description: str | None = None
+    visibility: str | None = Field(default=None, pattern="^(private|shared)$")
+
+
+class MemberRequest(BaseModel):
+    email: str
+    role: str = Field(pattern="^(admin|manager|employee|viewer)$")
+
+
+class MemberPatchRequest(BaseModel):
+    role: str = Field(pattern="^(admin|manager|employee|viewer)$")
+
+
+class ProjectSettingsRequest(BaseModel):
+    system_prompt: str | None = None
+    answer_language: str | None = None
+    top_k: int | None = Field(default=None, ge=1, le=100)
+    threshold: float | None = Field(default=None, ge=0, le=1)
+    memory_enabled: bool | None = None
+    memory_turns: int | None = Field(default=None, ge=0)
+
+
+class DislikeRequest(BaseModel):
+    dislike: bool | None = None
 
 
 class ApiKeyRequest(BaseModel):
@@ -117,10 +170,361 @@ def create_app(
             await pool.close()
 
     app = FastAPI(title="DocGuru Storage API", lifespan=lifespan)
+    cors_origins = os.getenv(
+        "CORS_ALLOW_ORIGINS",
+        "http://localhost:3000,http://localhost:5173,http://127.0.0.1:3000,http://127.0.0.1:5173",
+    )
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=[origin.strip() for origin in cors_origins.split(",") if origin.strip()],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
 
     @app.exception_handler(RequestValidationError)
     async def invalid_request(_request, _error):
         return JSONResponse(status_code=400, content={"error": "INVALID_REQUEST"})
+
+    async def authenticated_user(authorization: str | None):
+        if not authorization or not authorization.startswith("Bearer "):
+            raise HTTPException(status_code=401, detail="AUTHENTICATION_REQUIRED")
+        claims = verify_token(authorization[7:])
+        if claims is None:
+            raise HTTPException(status_code=401, detail="INVALID_BEARER_TOKEN")
+        async with app.state.pool.acquire() as connection:
+            user = await connection.fetchrow(
+                "SELECT user_id, email FROM users WHERE user_id=$1", claims["sub"]
+            )
+        if user is None:
+            raise HTTPException(status_code=401, detail="INVALID_BEARER_TOKEN")
+        return dict(user)
+
+    async def tenant_membership(tenant_id: str, user: dict):
+        async with app.state.pool.acquire() as connection:
+            member = await connection.fetchrow(
+                "SELECT role FROM tenant_members WHERE tenant_id=$1 AND user_id=$2",
+                tenant_id, user["user_id"],
+            )
+            exists = await connection.fetchval(
+                "SELECT EXISTS(SELECT 1 FROM tenant_quotas WHERE tenant_id=$1)", tenant_id
+            )
+        if not exists:
+            raise HTTPException(status_code=404, detail="TENANT_NOT_FOUND")
+        if member is None:
+            raise HTTPException(status_code=403, detail="TENANT_ACCESS_DENIED")
+        return member["role"]
+
+    @app.post("/v1/auth/signup", status_code=201)
+    async def signup(request: SignupRequest):
+        email = request.email.strip().lower()
+        if "@" not in email:
+            raise HTTPException(status_code=400, detail="INVALID_EMAIL")
+        async with app.state.pool.acquire() as connection:
+            async with connection.transaction():
+                try:
+                    user = await connection.fetchrow(
+                        "INSERT INTO users (email,password_hash) VALUES ($1,$2) RETURNING user_id,email",
+                        email, hash_password(request.password),
+                    )
+                except asyncpg.UniqueViolationError:
+                    raise HTTPException(status_code=409, detail="EMAIL_ALREADY_REGISTERED")
+                await connection.execute(
+                    "UPDATE tenant_members SET user_id=$2 WHERE lower(email)=$1 AND user_id IS NULL",
+                    email, user["user_id"],
+                )
+                if request.tenant_id:
+                    quota_exists = await connection.fetchval(
+                        "SELECT EXISTS(SELECT 1 FROM tenant_quotas WHERE tenant_id=$1)", request.tenant_id
+                    )
+                    if not quota_exists:
+                        raise HTTPException(status_code=404, detail="TENANT_NOT_FOUND")
+                    member = await connection.fetchrow(
+                        "SELECT role FROM tenant_members WHERE tenant_id=$1 AND user_id=$2",
+                        request.tenant_id, user["user_id"],
+                    )
+                    if member is None:
+                        member_count = await connection.fetchval(
+                            "SELECT count(*) FROM tenant_members WHERE tenant_id=$1", request.tenant_id
+                        )
+                        if member_count:
+                            raise HTTPException(status_code=403, detail="TENANT_INVITATION_REQUIRED")
+                        await connection.execute(
+                            "INSERT INTO tenant_members(tenant_id,email,user_id,role) VALUES($1,$2,$3,'owner')",
+                            request.tenant_id, email, user["user_id"],
+                        )
+        return {"access_token": issue_token(str(user["user_id"]), email), "token_type": "bearer",
+                "user": {"user_id": str(user["user_id"]), "email": email}}
+
+    @app.post("/v1/auth/login")
+    async def login(request: LoginRequest):
+        async with app.state.pool.acquire() as connection:
+            user = await connection.fetchrow(
+                "SELECT user_id,email,password_hash FROM users WHERE lower(email)=$1",
+                request.email.strip().lower(),
+            )
+        if user is None or not verify_password(request.password, user["password_hash"]):
+            raise HTTPException(status_code=401, detail="INVALID_CREDENTIALS")
+        return {"access_token": issue_token(str(user["user_id"]), user["email"]),
+                "token_type": "bearer", "user": {"user_id": str(user["user_id"]), "email": user["email"]}}
+
+    @app.get("/v1/auth/me")
+    async def get_me(authorization: Annotated[str | None, Header()] = None):
+        user = await authenticated_user(authorization)
+        async with app.state.pool.acquire() as connection:
+            rows = await connection.fetch(
+                "SELECT tm.tenant_id,tm.role FROM tenant_members tm WHERE tm.user_id=$1 ORDER BY tm.tenant_id",
+                user["user_id"],
+            )
+        return {"user_id": str(user["user_id"]), "email": user["email"],
+                "memberships": [dict(row) for row in rows]}
+
+    @app.get("/v1/tenants/{tenant_id}/documents")
+    async def list_documents(tenant_id: str, limit: int = Query(default=50, ge=1, le=500),
+                             offset: int = Query(default=0, ge=0),
+                             authorization: Annotated[str | None, Header()] = None):
+        user = await authenticated_user(authorization)
+        await tenant_membership(tenant_id, user)
+        async with app.state.pool.acquire() as connection:
+            quota = await connection.fetchrow(
+                "SELECT storage_used_bytes,storage_limit_bytes FROM tenant_quotas WHERE tenant_id=$1", tenant_id
+            )
+            rows = await connection.fetch(
+                """SELECT file_id,filename,size_bytes,current_version,content_hash,
+                          allowed_roles,updated_at FROM documents
+                   WHERE tenant_id=$1 AND is_deleted=FALSE ORDER BY updated_at DESC,file_id
+                   LIMIT $2 OFFSET $3""", tenant_id, limit, offset
+            )
+        return {"documents": [{"file_id": r["file_id"], "filename": r["filename"],
+                               "size_bytes": r["size_bytes"], "file_version": r["current_version"],
+                               "content_hash": r["content_hash"].strip(),
+                               "allowed_roles": r["allowed_roles"], "updated_at": r["updated_at"]}
+                              for r in rows], **dict(quota)}
+
+    @app.get("/v1/tenants/{tenant_id}/projects")
+    async def list_projects(tenant_id: str, authorization: Annotated[str | None, Header()] = None):
+        user = await authenticated_user(authorization)
+        role = await tenant_membership(tenant_id, user)
+        async with app.state.pool.acquire() as connection:
+            rows = await connection.fetch(
+                """SELECT project_id,tenant_id,owner_user_id,name,description,visibility,created_at,updated_at
+                   FROM projects WHERE tenant_id=$1 AND
+                     (owner_user_id=$2 OR visibility='shared' OR $3 IN ('owner','admin'))
+                   ORDER BY updated_at DESC""", tenant_id, user["user_id"], role
+            )
+        own = [dict(row) for row in rows if row["owner_user_id"] == user["user_id"]]
+        shared = [dict(row) for row in rows if row["owner_user_id"] != user["user_id"]]
+        return {"projects": own + shared, "your_projects": own, "shared_projects": shared}
+
+    @app.post("/v1/tenants/{tenant_id}/projects", status_code=201)
+    async def create_project(tenant_id: str, request: ProjectRequest,
+                             authorization: Annotated[str | None, Header()] = None):
+        user = await authenticated_user(authorization)
+        await tenant_membership(tenant_id, user)
+        async with app.state.pool.acquire() as connection:
+            async with connection.transaction():
+                row = await connection.fetchrow(
+                    """INSERT INTO projects(tenant_id,owner_user_id,name,description,visibility)
+                       VALUES($1,$2,$3,$4,$5) RETURNING *""", tenant_id, user["user_id"],
+                    request.name.strip(), request.description, request.visibility
+                )
+                await connection.execute("INSERT INTO project_settings(project_id) VALUES($1)", row["project_id"])
+        return dict(row)
+
+    @app.patch("/v1/tenants/{tenant_id}/projects/{project_id}")
+    async def update_project(tenant_id: str, project_id: str, request: ProjectPatchRequest,
+                             authorization: Annotated[str | None, Header()] = None):
+        user = await authenticated_user(authorization)
+        role = await tenant_membership(tenant_id, user)
+        async with app.state.pool.acquire() as connection:
+            current = await connection.fetchrow(
+                "SELECT * FROM projects WHERE tenant_id=$1 AND project_id=$2", tenant_id, project_id
+            )
+            if current is None:
+                row = None
+            elif current["owner_user_id"] != user["user_id"] and role not in {"owner", "admin"}:
+                row = None
+            else:
+                changes = request.model_dump(exclude_unset=True, exclude_none=True)
+                row = await connection.fetchrow(
+                    """UPDATE projects SET name=$3,description=$4,visibility=$5,updated_at=now()
+                       WHERE tenant_id=$1 AND project_id=$2 RETURNING *""", tenant_id, project_id,
+                    changes.get("name", current["name"]), changes.get("description", current["description"]),
+                    changes.get("visibility", current["visibility"]),
+                )
+        if row is None:
+            raise HTTPException(status_code=404, detail="PROJECT_NOT_FOUND")
+        return dict(row)
+
+    @app.delete("/v1/tenants/{tenant_id}/projects/{project_id}", status_code=204)
+    async def delete_project(tenant_id: str, project_id: str,
+                             authorization: Annotated[str | None, Header()] = None):
+        user = await authenticated_user(authorization)
+        role = await tenant_membership(tenant_id, user)
+        async with app.state.pool.acquire() as connection:
+            result = await connection.execute(
+                "DELETE FROM projects WHERE tenant_id=$1 AND project_id=$2 AND (owner_user_id=$3 OR $4 IN ('owner','admin'))",
+                tenant_id, project_id, user["user_id"], role,
+            )
+        if result.endswith(" 0"):
+            raise HTTPException(status_code=404, detail="PROJECT_NOT_FOUND")
+
+    @app.get("/v1/tenants/{tenant_id}/members")
+    async def list_members(tenant_id: str, authorization: Annotated[str | None, Header()] = None):
+        user = await authenticated_user(authorization)
+        await tenant_membership(tenant_id, user)
+        async with app.state.pool.acquire() as connection:
+            rows = await connection.fetch(
+                "SELECT email,role,user_id,created_at FROM tenant_members WHERE tenant_id=$1 ORDER BY email",
+                tenant_id,
+            )
+        return {"members": [dict(row) for row in rows]}
+
+    @app.post("/v1/tenants/{tenant_id}/members", status_code=201)
+    async def invite_member(tenant_id: str, request: MemberRequest,
+                            authorization: Annotated[str | None, Header()] = None):
+        user = await authenticated_user(authorization)
+        role = await tenant_membership(tenant_id, user)
+        if role not in {"owner", "admin"}:
+            raise HTTPException(status_code=403, detail="ADMIN_REQUIRED")
+        email = request.email.strip().lower()
+        async with app.state.pool.acquire() as connection:
+            invited = await connection.fetchrow("SELECT user_id FROM users WHERE lower(email)=$1", email)
+            row = await connection.fetchrow(
+                """INSERT INTO tenant_members(tenant_id,email,user_id,role) VALUES($1,$2,$3,$4)
+                   ON CONFLICT(tenant_id,email) DO UPDATE SET user_id=EXCLUDED.user_id,role=EXCLUDED.role
+                   RETURNING email,role,user_id,created_at""", tenant_id, email,
+                invited["user_id"] if invited else None, request.role,
+            )
+        return dict(row)
+
+    @app.patch("/v1/tenants/{tenant_id}/members/{email}")
+    async def update_member(tenant_id: str, email: str, request: MemberPatchRequest,
+                            authorization: Annotated[str | None, Header()] = None):
+        user = await authenticated_user(authorization)
+        role = await tenant_membership(tenant_id, user)
+        if role not in {"owner", "admin"}:
+            raise HTTPException(status_code=403, detail="ADMIN_REQUIRED")
+        async with app.state.pool.acquire() as connection:
+            row = await connection.fetchrow(
+                "UPDATE tenant_members SET role=$3 WHERE tenant_id=$1 AND lower(email)=lower($2) AND role<>'owner' RETURNING email,role,user_id,created_at",
+                tenant_id, email, request.role,
+            )
+        if row is None:
+            raise HTTPException(status_code=404, detail="MEMBER_NOT_FOUND")
+        return dict(row)
+
+    @app.delete("/v1/tenants/{tenant_id}/members/{email}", status_code=204)
+    async def delete_member(tenant_id: str, email: str,
+                            authorization: Annotated[str | None, Header()] = None):
+        user = await authenticated_user(authorization)
+        role = await tenant_membership(tenant_id, user)
+        if role not in {"owner", "admin"}:
+            raise HTTPException(status_code=403, detail="ADMIN_REQUIRED")
+        async with app.state.pool.acquire() as connection:
+            result = await connection.execute(
+                "DELETE FROM tenant_members WHERE tenant_id=$1 AND lower(email)=lower($2) AND role<>'owner'",
+                tenant_id, email,
+            )
+        if result.endswith(" 0"):
+            raise HTTPException(status_code=404, detail="MEMBER_NOT_FOUND")
+
+    @app.get("/v1/tenants/{tenant_id}/chat-logs")
+    async def list_chat_logs(tenant_id: str, limit: int = Query(default=50, ge=1, le=500),
+                             offset: int = Query(default=0, ge=0), project_id: str | None = None,
+                             authorization: Annotated[str | None, Header()] = None):
+        user = await authenticated_user(authorization)
+        await tenant_membership(tenant_id, user)
+        async with app.state.pool.acquire() as connection:
+            rows = await connection.fetch(
+                """SELECT id AS chat_id,user_id,session_id,project_id,question,answer,dislike,abstained,
+                          top_score,threshold,created_at FROM chat_history
+                   WHERE tenant_id=$1 AND ($2::text IS NULL OR project_id=$2)
+                   ORDER BY created_at DESC,id DESC LIMIT $3 OFFSET $4""",
+                tenant_id, project_id, limit, offset,
+            )
+            total = await connection.fetchval(
+                "SELECT count(*) FROM chat_history WHERE tenant_id=$1 AND ($2::text IS NULL OR project_id=$2)",
+                tenant_id, project_id,
+            )
+        return {"chat_logs": [dict(row) for row in rows], "total": total,
+                "limit": limit, "offset": offset}
+
+    @app.patch("/v1/tenants/{tenant_id}/chat-logs/{chat_id}/dislike")
+    async def set_chat_dislike(tenant_id: str, chat_id: int, request: DislikeRequest = DislikeRequest(),
+                               authorization: Annotated[str | None, Header()] = None):
+        user = await authenticated_user(authorization)
+        await tenant_membership(tenant_id, user)
+        async with app.state.pool.acquire() as connection:
+            row = await connection.fetchrow(
+                """UPDATE chat_history SET dislike=COALESCE($3,NOT dislike)
+                   WHERE tenant_id=$1 AND id=$2 RETURNING id AS chat_id,dislike""",
+                tenant_id, chat_id, request.dislike,
+            )
+        if row is None:
+            raise HTTPException(status_code=404, detail="CHAT_LOG_NOT_FOUND")
+        return dict(row)
+
+    @app.delete("/v1/tenants/{tenant_id}/chat-logs")
+    async def delete_chat_logs(tenant_id: str, project_id: str | None = None,
+                               authorization: Annotated[str | None, Header()] = None):
+        user = await authenticated_user(authorization)
+        await tenant_membership(tenant_id, user)
+        async with app.state.pool.acquire() as connection:
+            result = await connection.execute(
+                "DELETE FROM chat_history WHERE tenant_id=$1 AND ($2::text IS NULL OR project_id=$2)",
+                tenant_id, project_id,
+            )
+        return {"deleted_count": int(result.rsplit(" ", 1)[-1])}
+
+    async def visible_project(tenant_id: str, project_id: str, user: dict, role: str):
+        async with app.state.pool.acquire() as connection:
+            row = await connection.fetchrow(
+                "SELECT * FROM projects WHERE tenant_id=$1 AND project_id=$2", tenant_id, project_id
+            )
+        if row is None:
+            raise HTTPException(status_code=404, detail="PROJECT_NOT_FOUND")
+        if row["owner_user_id"] != user["user_id"] and row["visibility"] != "shared" and role not in {"owner", "admin"}:
+            raise HTTPException(status_code=403, detail="PROJECT_ACCESS_DENIED")
+        return row
+
+    @app.get("/v1/tenants/{tenant_id}/projects/{project_id}/settings")
+    async def get_project_settings(tenant_id: str, project_id: str,
+                                   authorization: Annotated[str | None, Header()] = None):
+        user = await authenticated_user(authorization)
+        role = await tenant_membership(tenant_id, user)
+        await visible_project(tenant_id, project_id, user, role)
+        async with app.state.pool.acquire() as connection:
+            row = await connection.fetchrow(
+                "SELECT system_prompt,answer_language,top_k,threshold,memory_enabled,memory_turns,updated_at FROM project_settings WHERE project_id=$1",
+                project_id,
+            )
+        return dict(row)
+
+    @app.patch("/v1/tenants/{tenant_id}/projects/{project_id}/settings")
+    async def patch_project_settings(tenant_id: str, project_id: str, request: ProjectSettingsRequest,
+                                     authorization: Annotated[str | None, Header()] = None):
+        user = await authenticated_user(authorization)
+        role = await tenant_membership(tenant_id, user)
+        project = await visible_project(tenant_id, project_id, user, role)
+        if project["owner_user_id"] != user["user_id"] and role not in {"owner", "admin"}:
+            raise HTTPException(status_code=403, detail="PROJECT_OWNER_REQUIRED")
+        allowed = {"system_prompt", "answer_language", "top_k", "threshold", "memory_enabled", "memory_turns"}
+        changes = request.model_dump(exclude_unset=True, exclude_none=True)
+        if not changes:
+            return await get_project_settings(tenant_id, project_id, authorization)
+        async with app.state.pool.acquire() as connection:
+            current = await connection.fetchrow("SELECT * FROM project_settings WHERE project_id=$1", project_id)
+            values = {key: changes.get(key, current[key]) for key in allowed}
+            row = await connection.fetchrow(
+                """UPDATE project_settings SET system_prompt=$2,answer_language=$3,top_k=$4,
+                   threshold=$5,memory_enabled=$6,memory_turns=$7,updated_at=now()
+                   WHERE project_id=$1 RETURNING system_prompt,answer_language,top_k,threshold,
+                   memory_enabled,memory_turns,updated_at""", project_id, values["system_prompt"],
+                values["answer_language"], values["top_k"], values["threshold"],
+                values["memory_enabled"], values["memory_turns"],
+            )
+        return dict(row)
 
     @app.post("/v1/tenants", status_code=201)
     async def create_tenant(request: TenantRequest):
@@ -138,13 +542,15 @@ def create_app(
         tenant_id: str,
         file_id: str = Form(..., min_length=1),
         file: UploadFile = File(...),
+        allowed_roles: list[str] = Form(default=["public"]),
+        project_id: str | None = Form(default=None),
     ):
         content = await file.read(MAX_UPLOAD_BYTES + 1)
         if len(content) > MAX_UPLOAD_BYTES:
             return JSONResponse(status_code=413, content={"error": "UPLOAD_TOO_LARGE"})
         try:
             result = await app.state.storage.upload_document(
-                tenant_id, file_id, file.filename or "", content
+                tenant_id, file_id, file.filename or "", content, allowed_roles, project_id
             )
         except TenantNotFound as error:
             return JSONResponse(status_code=404, content={"error": "TENANT_NOT_FOUND"})
@@ -376,18 +782,39 @@ def create_app(
         return job
 
     @app.post("/v1/query")
-    async def query(request: QueryRequest, response: Response, x_api_key: Annotated[str | None, Header()] = None):
+    async def query(request: QueryRequest, response: Response, x_api_key: Annotated[str | None, Header()] = None,
+                    authorization: Annotated[str | None, Header()] = None):
         if x_api_key:
             await authorize_query_key(x_api_key, request.tenant_id, response)
+        settings = {}
+        effective_user_roles = request.user_roles
+        effective_user_id = request.user_id
+        if request.project_id:
+            user = await authenticated_user(authorization)
+            role = await tenant_membership(request.tenant_id, user)
+            effective_user_roles = [role]
+            effective_user_id = str(user["user_id"])
+            await visible_project(request.tenant_id, request.project_id, user, role)
+            async with app.state.pool.acquire() as connection:
+                settings = dict(await connection.fetchrow(
+                    "SELECT system_prompt,answer_language,top_k,threshold,memory_enabled,memory_turns FROM project_settings WHERE project_id=$1",
+                    request.project_id,
+                ))
         try:
             result = await app.state.query.query(
                 tenant_id=request.tenant_id,
                 question=request.question,
-                user_id=request.user_id,
+                user_id=effective_user_id,
                 session_id=request.session_id,
-                user_roles=request.user_roles,
+                user_roles=effective_user_roles,
                 file_path_prefix=request.file_path_prefix,
-                limit=request.limit,
+                limit=request.limit if request.limit is not None else settings.get("top_k", 10),
+                threshold=request.threshold if request.threshold is not None else settings.get("threshold"),
+                project_id=request.project_id,
+                system_prompt=request.system_prompt if request.system_prompt is not None else settings.get("system_prompt"),
+                answer_language=request.answer_language if request.answer_language is not None else settings.get("answer_language"),
+                memory_enabled=request.memory_enabled if request.memory_enabled is not None else settings.get("memory_enabled"),
+                memory_turns=request.memory_turns if request.memory_turns is not None else settings.get("memory_turns"),
             )
             return result
         except QueryTenantNotFound:

@@ -33,7 +33,9 @@ class QueryService:
         self._duckdb = duckdb_router or DuckDBRouter()
 
     async def query(self, *, tenant_id, question, user_id=None, session_id=None,
-                    user_roles=(), file_path_prefix=None, limit=10):
+                    user_roles=(), file_path_prefix=None, limit=10, threshold=None,
+                    project_id=None, system_prompt=None, answer_language=None,
+                    memory_enabled=None, memory_turns=None):
         quota = await self._precheck_quota(tenant_id)
         if self._qdrant is None:
             raise RuntimeError("Qdrant query adapter is not configured")
@@ -59,6 +61,9 @@ class QueryService:
         ]
         candidates = self._reranker.rank(question, candidates)
         abstained, top_score = self._reranker.abstains(candidates)
+        effective_threshold = threshold if threshold is not None else self._reranker.threshold
+        if threshold is not None:
+            abstained = top_score < effective_threshold
         if abstained:
             answer = ABSTENTION_ANSWER
             sources = []
@@ -74,16 +79,23 @@ class QueryService:
                 sources = candidates[:limit]
         await self._debit_and_log(
             tenant_id=tenant_id, user_id=user_id, session_id=session_id,
-            question=question, answer=answer, abstained=abstained,
-            top_score=top_score, threshold=self._reranker.threshold, quota=quota,
+            question=question, answer=answer, abstained=abstained, project_id=project_id,
+            top_score=top_score, threshold=effective_threshold, quota=quota,
         )
-        return {
+        response = {
             "answer": answer,
             "abstained": abstained,
             "top_score": top_score,
-            "threshold": self._reranker.threshold,
+            "threshold": effective_threshold,
             "sources": sources,
         }
+        if project_id is not None:
+            response["project_id"] = project_id
+            response["settings"] = {
+                "system_prompt": system_prompt, "answer_language": answer_language,
+                "memory_enabled": memory_enabled, "memory_turns": memory_turns,
+            }
+        return response
 
     async def _precheck_quota(self, tenant_id):
         async with self._pool.acquire() as connection:
@@ -100,18 +112,18 @@ class QueryService:
         return dict(quota)
 
     async def _debit_and_log(self, *, tenant_id, user_id, session_id, question,
-                             answer, abstained, top_score, threshold, quota):
+                             answer, abstained, top_score, threshold, quota, project_id=None):
         async with self._pool.acquire() as connection:
             async with connection.transaction():
                 if quota["plan_type"] == "on_premise":
                     row = await connection.fetchrow(
                         """INSERT INTO chat_history
-                           (tenant_id,user_id,session_id,question,answer,abstained,top_score,threshold)
-                           SELECT $1,$2,$3,$4,$5,$6,$7,$8
+                           (tenant_id,user_id,session_id,question,answer,abstained,top_score,threshold,project_id)
+                           SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9
                            WHERE EXISTS (SELECT 1 FROM tenant_quotas
                                          WHERE tenant_id=$1 AND plan_type='on_premise')
                            RETURNING id""",
-                        tenant_id, user_id, session_id, question, answer, abstained, top_score, threshold,
+                        tenant_id, user_id, session_id, question, answer, abstained, top_score, threshold, project_id,
                     )
                     if row is not None:
                         return
@@ -135,9 +147,9 @@ class QueryService:
                     )
                 await connection.execute(
                     """INSERT INTO chat_history
-                       (tenant_id,user_id,session_id,question,answer,abstained,top_score,threshold)
-                       VALUES ($1,$2,$3,$4,$5,$6,$7,$8)""",
-                    tenant_id, user_id, session_id, question, answer, abstained, top_score, threshold,
+                       (tenant_id,user_id,session_id,question,answer,abstained,top_score,threshold,project_id)
+                       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)""",
+                    tenant_id, user_id, session_id, question, answer, abstained, top_score, threshold, project_id,
                 )
 
     async def export_chat_logs(self, *, tenant_id, start_date=None, end_date=None,
