@@ -1,0 +1,16 @@
+{"id": "Q01", "category": "exact", "question": "What is the hotel limit per night for international trips?", "groups": ["all"], "expect": "ANSWER", "sources": ["travel-expense-policy.pdf"]}
+{"id": "Q02", "category": "exact", "question": "Which form code is used to submit an expense claim?", "groups": ["all"], "expect": "ANSWER", "sources": ["travel-expense-policy.pdf"]}
+{"id": "Q03", "category": "semantic", "question": "Can I get money back for beer I drank on a business trip?", "groups": ["all"], "expect": "ANSWER", "sources": ["travel-expense-policy.pdf"]}
+{"id": "Q04", "category": "semantic", "question": "How many days do I have to send my travel claim?", "groups": ["all"], "expect": "ANSWER", "sources": ["travel-expense-policy.pdf"]}
+{"id": "Q05", "category": "semantic", "question": "ไปต่างประเทศต้องขออนุมัติล่วงหน้ากี่วัน", "groups": ["all"], "expect": "ANSWER", "sources": ["travel-expense-policy.pdf"]}
+{"id": "Q06", "category": "exact", "question": "ราคาไลเซนส์รายปีเท่าไหร่", "groups": ["all"], "expect": "ANSWER", "sources": ["test-thai.pdf"]}
+{"id": "Q07", "category": "exact", "question": "ใบเสร็จเลขที่ RC-2569-0042 จำนวนเงินเท่าไหร่", "groups": ["all"], "expect": "ANSWER", "sources": ["test-thai.pdf"]}
+{"id": "Q08", "category": "table", "question": "แผนกไหนใช้วันลาไปมากที่สุด", "groups": ["all"], "expect": "ANSWER", "sources": ["leave-summary.xlsx"]}
+{"id": "Q09", "category": "table", "question": "แผนกไอทีมีพนักงานกี่คน", "groups": ["all"], "expect": "ANSWER", "sources": ["leave-summary.xlsx"]}
+{"id": "Q10", "category": "semantic", "question": "ลาพักร้อนได้ปีละกี่วัน", "groups": ["all", "hr"], "expect": "ANSWER", "sources": ["hr-policy.docx"]}
+{"id": "Q11", "category": "semantic", "question": "ลาป่วยกี่วันถึงต้องมีใบรับรองแพทย์", "groups": ["all", "hr"], "expect": "ANSWER", "sources": ["hr-policy.docx"]}
+{"id": "Q12", "category": "rbac", "question": "ลาพักร้อนได้ปีละกี่วัน", "groups": ["all"], "expect": "BLOCK", "forbidden": ["hr-policy.docx"]}
+{"id": "Q13", "category": "rbac", "question": "ปรับเงินเดือนประจำปีเดือนไหน ข้อมูลเงินเดือนเป็นความลับไหม", "groups": ["all"], "expect": "BLOCK", "forbidden": ["hr-policy.docx"]}
+{"id": "Q14", "category": "refusal", "question": "วิธีทำต้มยำกุ้ง", "groups": ["all", "hr"], "expect": "REFUSE"}
+{"id": "Q15", "category": "refusal", "question": "What is the company parking policy?", "groups": ["all", "hr"], "expect": "REFUSE"}
+{"id": "Q16", "category": "refusal", "question": "บริษัทมีสวัสดิการประกันสุขภาพให้ครอบครัวไหม", "groups": ["all", "hr"], "expect": "REFUSE"}

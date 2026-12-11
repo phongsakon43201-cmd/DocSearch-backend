@@ -1,0 +1,8 @@
+easyocr
+FlagEmbedding
+docling
+markitdown[all]
+rapidocr
+onnxruntime-gpu
+torch
+transformers

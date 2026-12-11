@@ -9,6 +9,14 @@ from qdrant_client import QdrantClient
 
 from docguru_backend.api import create_app
 from docguru_backend.qdrant_store import DEFAULT_COLLECTION, QdrantStore
+from docguru_ai import contract as e1_contract
+from docguru_ai.adapters import (
+    E1DocumentIngestionAdapter,
+    E1ReceiptInspectorAdapter,
+    E1RerankerAdapter,
+    E1TabularQueryAdapter,
+)
+from docguru_ai.config import settings as e1_settings
 
 
 def create_production_app() -> FastAPI:
@@ -18,12 +26,25 @@ def create_production_app() -> FastAPI:
     qdrant_url = os.getenv("QDRANT_URL", "http://qdrant:6333")
     collection = os.getenv("QDRANT_COLLECTION", DEFAULT_COLLECTION)
     qdrant_api_key = os.getenv("QDRANT_API_KEY") or None
+    e1_settings.qdrant_url = qdrant_url
+    e1_settings.qdrant_api_key = qdrant_api_key or ""
+    ingestion_adapter = E1DocumentIngestionAdapter()
     qdrant_client = QdrantClient(url=qdrant_url, api_key=qdrant_api_key)
     qdrant_store = QdrantStore(
-        qdrant_url, collection=collection, api_key=qdrant_api_key, client=qdrant_client
+        qdrant_url,
+        collection=collection,
+        api_key=qdrant_api_key,
+        client=qdrant_client,
+        ingestion_adapter=ingestion_adapter,
+        pretokenize=lambda text: e1_contract.pretokenize(text).split(),
     )
     application = create_app(
-        database_url, qdrant_store=qdrant_store, close_qdrant_client=True
+        database_url,
+        qdrant_store=qdrant_store,
+        close_qdrant_client=True,
+        reranker=E1RerankerAdapter(threshold=0.30),
+        duckdb_router=E1TabularQueryAdapter(),
+        receipt_inspector=E1ReceiptInspectorAdapter(),
     )
     application.state.qdrant_store = qdrant_store
     application.state.auth_token_secret = os.getenv("AUTH_TOKEN_SECRET", "")

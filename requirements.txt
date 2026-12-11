@@ -1,4 +1,4 @@
-﻿httpx
+httpx
 fastapi
 uvicorn
 duckdb
@@ -9,3 +9,9 @@ asyncpg
 python-multipart
 pytest-asyncio
 redis>=5.0
+pythainlp
+pandas
+openpyxl
+pillow
+imagehash
+pydantic-settings

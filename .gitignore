@@ -1,7 +1,21 @@
-﻿.venv/
+.venv/
 __pycache__/
 tmp_pst/
 pst_out/
 .env
 qdrant_storage/
 *.pyc
+
+# Local secrets, model weights, corpora, and editor state
+.env
+models/
+*.onnx
+*.bin
+*.safetensors
+*.gguf
+corpus/
+engineer1_kit/corpus/
+.vscode/
+eval/ocr/
+eval/receipts/
+eval/export_a2ui_sample.py

@@ -4,6 +4,7 @@ import httpx
 import pytest
 
 from docguru_backend.app import create_production_app
+from docguru_ai.adapters import E1DocumentIngestionAdapter
 
 
 class HealthyPool:
@@ -89,6 +90,8 @@ async def test_readyz_reports_degraded_dependencies_with_503(app):
 
 def test_production_app_reads_deployment_environment(app):
     assert app.state.qdrant_store.collection == "docsearch_prod"
+    assert app.state.qdrant_store.pretokenize("พนักงานลาพักร้อน")
+    assert isinstance(app.state.qdrant_store.ingestion_adapter, E1DocumentIngestionAdapter)
     cors = next(middleware for middleware in app.user_middleware
                 if middleware.cls.__name__ == "CORSMiddleware")
     assert cors.kwargs["allow_origins"] == ["https://app.example.test"]

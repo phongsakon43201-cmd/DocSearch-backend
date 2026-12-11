@@ -41,7 +41,8 @@ from docguru_backend.query_service import (
     QueryService,
     QueryTenantNotFound,
 )
-from docguru_backend.rerank_client import RerankClient
+from docguru_backend.rerank_client import RerankClient, RerankerAdapter
+from docguru_backend.duckdb_router import TabularQueryAdapter
 from docguru_backend.api_key_service import ApiKeyNotFound, ApiKeyService, InvalidApiKeyScopes
 from docguru_backend.line_webhook_service import (
     HttpxLineContentFetcher, LineContentFetcher, LineWebhookService,
@@ -131,6 +132,8 @@ def create_app(
     rerank_threshold: float = 0.30,
     line_content_fetcher: LineContentFetcher | None = None,
     receipt_inspector: ReceiptInspectorAdapter | None = None,
+    reranker: RerankerAdapter | None = None,
+    duckdb_router: TabularQueryAdapter | None = None,
     rate_limiter: RateLimiter | None = None,
     close_qdrant_client: bool = False,
 ) -> FastAPI:
@@ -148,7 +151,10 @@ def create_app(
             app.state.qdrant_store = qdrant_store
             app.state.storage = StorageService(pool, qdrant_store=qdrant_store)
             app.state.query = QueryService(
-                pool, qdrant_store, reranker=RerankClient(rerank_threshold)
+                pool,
+                qdrant_store,
+                reranker=reranker or RerankClient(rerank_threshold),
+                duckdb_router=duckdb_router,
             )
             app.state.api_keys = ApiKeyService(pool)
             if rate_limiter is None:

@@ -28,6 +28,14 @@ class DocumentIngestionAdapter(Protocol):
     def parse(self, filename: str, content: bytes) -> str: ...
 
 
+@runtime_checkable
+class DocumentIndexingAdapter(Protocol):
+    def index_document(
+        self, *, tenant_id: str, doc_id: str, version: int, content_hash: str,
+        content: bytes, filename: str, allowed_roles: Sequence[str] = ("public",),
+    ) -> bool: ...
+
+
 class QdrantStore:
     """Own collection setup, idempotent chunk indexing, and authorized search."""
 
@@ -166,6 +174,16 @@ class QdrantStore:
         filename: str,
         allowed_roles: Sequence[str] = ("public",),
     ) -> bool:
+        if isinstance(self.ingestion_adapter, DocumentIndexingAdapter):
+            return self.ingestion_adapter.index_document(
+                tenant_id=tenant_id,
+                doc_id=doc_id,
+                version=version,
+                content_hash=content_hash,
+                content=content,
+                filename=filename,
+                allowed_roles=allowed_roles,
+            )
         if self.is_unchanged(tenant_id, doc_id, content_hash):
             self._deprecate_prior_versions(tenant_id, doc_id, version)
             return False

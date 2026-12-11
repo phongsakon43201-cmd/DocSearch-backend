@@ -6,3 +6,9 @@ python-multipart
 qdrant-client
 redis>=5.0
 uvicorn[standard]
+pythainlp
+pandas
+openpyxl
+pillow
+imagehash
+pydantic-settings
