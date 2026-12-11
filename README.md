@@ -41,6 +41,8 @@ The local proxy uses Caddy's internal CA. Production Cloud SaaS deployments set 
 
 For a connected host, copy `.env.example` to `.env`, replace the `CHANGE_ME` values, ensure the model paths and credentials match the deployment, then start the production Compose stack. Enable profiles as needed:
 
+For a guided, repeatable `.env` setup on a connected DGX Spark host, run [`scripts/dgx-env-setup-wizard.sh`](scripts/dgx-env-setup-wizard.sh).
+
 ```bash
 cp .env.example .env
 # Edit .env before starting services.
