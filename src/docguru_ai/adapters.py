@@ -115,11 +115,58 @@ class E1TabularQueryAdapter:
             cols, rows = tables.run_readonly(sql, table_names)
         return {"sql": sql, "columns": cols, "rows": rows, "attempts": attempts, "chart": bool(obj.get("chart"))}
 
+    @staticmethod
+    def _deterministic_csv_fallback(table_name: str) -> TabularQueryResult:
+        """Return a small, literal CSV sample when local deterministic mode has no LLM."""
+        from . import tables
+        from .answer import to_blocks
+
+        table_columns, table_rows = tables.run_readonly(
+            f'SELECT * FROM "{table_name}"', [table_name], limit=5,
+        )
+        columns = [str(column) for column in table_columns[:20]]
+        rows = [
+            [value if value is None or isinstance(value, (str, int, float, bool)) else str(value)
+             for value in row[:20]]
+            for row in table_rows
+        ]
+
+        answer = (
+            f"LLM ไม่พร้อมใช้งาน จึงแสดงข้อมูล {len(rows)} แถวแรกจาก CSV ที่ค้นพบโดยตรง\n"
+            + "\n".join(
+                ", ".join(f"{column}: {value}" for column, value in zip(columns, row))
+                for row in rows
+            )
+            if rows else "ไม่พบแถวข้อมูลใน CSV ที่ค้นพบ"
+        )
+        blocks = to_blocks(answer, table={"columns": columns, "rows": rows} if columns else None)
+        return TabularQueryResult(answer, a2ui_blocks=blocks)
+
     def answer(self, question: str, sources: list[dict]) -> TabularQueryResult:
         names = self._tables(sources)
         if not names:
             self.last_result = None
             return TabularQueryResult("")
+        from . import llm, tables
+        csv_names = []
+        seen_csv_names = set()
+        for source in sources:
+            doc_id = source.get("doc_id")
+            if not doc_id or not str(source.get("file_path", "")).lower().endswith(".csv"):
+                continue
+            for table in tables.tables_for(doc_id, ["*"]):
+                name = table["table"]
+                if name not in seen_csv_names:
+                    seen_csv_names.add(name)
+                    csv_names.append(name)
+        if embedder_mode() == "deterministic" and csv_names and not llm.available():
+            result = self._deterministic_csv_fallback(csv_names[0])
+            table_block = next((block for block in result.a2ui_blocks or [] if block["type"] == "table"), {})
+            self.last_result = {
+                "columns": table_block.get("columns", []), "rows": table_block.get("rows", []),
+                "sql": None, "chart": False, "fallback": True,
+            }
+            return result
         r = self.query(question, names)
         self.last_result = r
         return self.to_result(r["columns"], r["rows"], r["sql"], r["chart"])

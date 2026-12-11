@@ -1,4 +1,6 @@
 """E1TabularQueryAdapter (ส่วนที่ไม่ต้องใช้ LLM) และการแบ่งชิ้นตามหน้า (page_number ใน payload)"""
+import pytest
+
 from docguru_ai import index, tables
 from docguru_ai.adapters import E1TabularQueryAdapter
 
@@ -12,6 +14,7 @@ def test_csv_query_returns_answer_and_a2ui_table_without_optional_tabulate(tmp_p
         "docguru_ai.llm.chat_json",
         lambda *_args, **_kwargs: ({"sql": f'SELECT name FROM "{names[0]}"', "chart": False}, {}),
     )
+    monkeypatch.setattr("docguru_ai.llm.available", lambda: True)
 
     result = E1TabularQueryAdapter().answer(
         "list the names", [{"doc_id": "csvquery01", "file_path": str(csv_path)}],
@@ -23,6 +26,25 @@ def test_csv_query_returns_answer_and_a2ui_table_without_optional_tabulate(tmp_p
         {"type": "table", "columns": ["name"], "rows": [["A"], ["B"]],
          "fallback_markdown": "| name |\n|---|\n| A |\n| B |"},
     ]
+
+
+def test_vllm_csv_query_stays_fail_closed_when_llm_is_unavailable(tmp_path, monkeypatch):
+    csv_path = tmp_path / "people-vllm.csv"
+    csv_path.write_text("name\nA\n", encoding="utf-8")
+    monkeypatch.setattr(tables.settings, "data_dir", tmp_path)
+    names, _ = tables.load_tabular(csv_path, "csvvllm01")
+    tables.register(names, "csvvllm01", csv_path.name, ["*"])
+    monkeypatch.setenv("EMBEDDER_MODE", "vllm")
+    monkeypatch.setattr("docguru_ai.llm.available", lambda: False)
+    monkeypatch.setattr(
+        "docguru_ai.llm.chat_json",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("LLM unavailable")),
+    )
+
+    with pytest.raises(RuntimeError, match="LLM unavailable"):
+        E1TabularQueryAdapter().answer(
+            "list names", [{"doc_id": "csvvllm01", "file_path": str(csv_path)}],
+        )
 
 
 def test_is_tabular_by_extension_or_loaded_tables(thai_financial_xlsx):

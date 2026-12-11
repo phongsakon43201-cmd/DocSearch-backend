@@ -211,5 +211,93 @@ async def test_tabular_query_keeps_legacy_string_and_dict_results(legacy_result,
     assert "a2ui_blocks" not in response
 
 
+@pytest.mark.asyncio
+async def test_deterministic_csv_query_without_llm_returns_http_sources_and_table_blocks(
+    tmp_path, monkeypatch,
+):
+    from docguru_ai import llm, tables
+    from docguru_ai.adapters import E1RerankerAdapter, E1TabularQueryAdapter
+
+    monkeypatch.setenv("EMBEDDER_MODE", "deterministic")
+    monkeypatch.setattr(llm, "available", lambda: False)
+    monkeypatch.setattr(tables.settings, "data_dir", tmp_path)
+    csv_path = tmp_path / "staff.csv"
+    csv_path.write_text("name,department\nNok,HR\nMali,Finance\n", encoding="utf-8")
+    names, _ = tables.load_tabular(csv_path, "csv-http-local")
+    tables.register(names, "csv-http-local", csv_path.name, ["*"])
+
+    class RetrievedCSV:
+        embedder = staticmethod(lambda _question: [0.0])
+
+        @staticmethod
+        def sparse_query_vectors(_question):
+            return [], []
+
+        @staticmethod
+        def hybrid_query_rrf(**_kwargs):
+            point = type("Point", (), {
+                "score": 0.9,
+                "payload": {
+                    "chunk_text": "name: Nok, department: HR",
+                    "doc_id": "csv-http-local",
+                    "file_path": str(csv_path),
+                    "source": "staff.csv",
+                    "retrieval_score": 0.9,
+                },
+            })()
+            return type("Result", (), {"points": [point]})()
+
+    app = create_app("postgresql://unused")
+    app.state.query = QueryService(
+        _Pool(), RetrievedCSV(), reranker=E1RerankerAdapter(threshold=0.3),
+        duckdb_router=E1TabularQueryAdapter(),
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        response = await client.post("/v1/query", json={
+            "tenant_id": "tenant", "question": "show staff rows",
+        })
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["abstained"] is False
+    assert body["sources"][0]["doc_id"] == "csv-http-local"
+    assert body["sources"][0]["source"] == "staff.csv"
+    assert {tuple(row) for block in body["a2ui_blocks"] if block["type"] == "table"
+            for row in block["rows"]} == {("Nok", "HR"), ("Mali", "Finance")}
+    assert "Nok" in body["answer"] and "Mali" in body["answer"]
+
+
+@pytest.mark.asyncio
+async def test_thai_query_below_threshold_abstains_without_sources_or_citations():
+    from docguru_ai.adapters import E1RerankerAdapter
+
+    class WeakThaiMatch:
+        embedder = staticmethod(lambda _question: [0.0])
+
+        @staticmethod
+        def sparse_query_vectors(_question):
+            return [], []
+
+        @staticmethod
+        def hybrid_query_rrf(**_kwargs):
+            point = type("Point", (), {
+                "score": 0.2,
+                "payload": {"chunk_text": "ข้อมูลที่ไม่เกี่ยวข้อง", "doc_id": "thai-doc"},
+            })()
+            return type("Result", (), {"points": [point]})()
+
+    response = await QueryService(
+        _Pool(), WeakThaiMatch(),
+        reranker=E1RerankerAdapter(threshold=0.3, scorer=lambda _pairs: [0.2]),
+    ).query(tenant_id="tenant", question="นโยบายลาพักร้อนมีอะไรบ้าง")
+
+    assert response["abstained"] is True
+    assert response["answer"] == "ไม่พบในเอกสาร"
+    assert response["sources"] == []
+    assert response["top_score"] < response["threshold"]
+
+
 def test_reranker_default_abstention_threshold_is_calibrated():
     assert RerankClient().threshold == 0.30
