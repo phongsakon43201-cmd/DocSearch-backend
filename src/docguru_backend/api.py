@@ -37,6 +37,7 @@ from docguru_backend.storage_service import (
     migration_sql,
 )
 from docguru_backend.query_service import (
+    AnswerGeneratorAdapter,
     QueryQuotaExceeded,
     QueryService,
     QueryTenantNotFound,
@@ -134,6 +135,7 @@ def create_app(
     receipt_inspector: ReceiptInspectorAdapter | None = None,
     reranker: RerankerAdapter | None = None,
     duckdb_router: TabularQueryAdapter | None = None,
+    answer_generator: AnswerGeneratorAdapter | None = None,
     rate_limiter: RateLimiter | None = None,
     close_qdrant_client: bool = False,
 ) -> FastAPI:
@@ -155,6 +157,7 @@ def create_app(
                 qdrant_store,
                 reranker=reranker or RerankClient(rerank_threshold),
                 duckdb_router=duckdb_router,
+                answer_generator=answer_generator,
             )
             app.state.api_keys = ApiKeyService(pool)
             if rate_limiter is None:

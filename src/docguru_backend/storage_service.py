@@ -270,7 +270,10 @@ class StorageService:
     async def get_quota(self, tenant_id: str) -> dict:
         async with self._pool.acquire() as connection:
             quota = await connection.fetchrow(
-                """SELECT tenant_id, storage_limit_bytes, storage_used_bytes
+                """SELECT tenant_id, plan_type, query_limit_monthly,
+                          queries_used_month, query_month,
+                          date_trunc('month', now())::date AS current_month,
+                          storage_limit_bytes, storage_used_bytes
                    FROM tenant_quotas WHERE tenant_id=$1""",
                 tenant_id,
             )
@@ -287,8 +290,18 @@ class StorageService:
                    ORDER BY file_id, version""",
                 tenant_id,
             )
+        used_month = quota["queries_used_month"] if quota["query_month"] == quota["current_month"] else 0
+        plan_type = "cloud_saas" if quota["plan_type"] == "cloud" else "on_prem_dgx"
+        storage_limit = quota["storage_limit_bytes"]
+        storage_used = quota["storage_used_bytes"]
+        query_limit = quota["query_limit_monthly"] if plan_type == "cloud_saas" else None
         return {
             **dict(quota),
+            "plan_type": plan_type,
+            "queries_used_monthly": used_month,
+            "query_limit_monthly": query_limit,
+            "storage_used_gb": storage_used / (1024 ** 3),
+            "storage_limit_gb": storage_limit / (1024 ** 3),
             "transactions": [dict(row) for row in transactions],
             "versions": [dict(row) for row in versions],
         }

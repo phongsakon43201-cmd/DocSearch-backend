@@ -46,12 +46,13 @@ class FakeReceiptInspector:
 
     async def inspect(
         self, *, tenant_id: str, message_id: str, media_type: str,
-        content: bytes, content_hash: str,
+        content: bytes, content_hash: str, submitted_by: str | None = None,
     ) -> dict:
         self.calls.append({
             "tenant_id": tenant_id, "message_id": message_id,
             "media_type": media_type, "content": content,
             "content_hash": content_hash,
+            "submitted_by": submitted_by,
         })
         if self.error:
             raise self.error
@@ -142,11 +143,12 @@ def signed_body(body: bytes) -> str:
     return base64.b64encode(digest).decode()
 
 
-def line_body(event_id: str, message_id: str) -> bytes:
+def line_body(event_id: str, message_id: str, user_id: str | None = None) -> bytes:
     return json.dumps({
         "destination": "U-destination-1",
         "events": [{
             "type": "message", "webhookEventId": event_id,
+            "source": {"userId": user_id} if user_id else {},
             "message": {"id": message_id, "type": "image"},
         }],
     }, separators=(",", ":")).encode()
@@ -186,7 +188,7 @@ async def test_line_rejects_missing_invalid_signature_or_unset_secret(live_app, 
 async def test_line_valid_signature_acknowledges_queues_and_processes_media(live_app):
     app, client, fetcher, inspector = live_app
     await register_line_channel(app)
-    body = line_body("evt-success", "msg-success")
+    body = line_body("evt-success", "msg-success", "line-user-123")
     response = await client.post("/webhooks/line", content=body,
                                  headers={"X-Line-Signature": signed_body(body)})
     assert response.status_code == 200, response.text
@@ -199,6 +201,7 @@ async def test_line_valid_signature_acknowledges_queues_and_processes_media(live
     assert inspector.calls == [{
         "tenant_id": "line-a", "message_id": "msg-success", "media_type": "image",
         "content": b"receipt image bytes", "content_hash": expected_hash,
+        "submitted_by": "line-user-123",
     }]
     assert status.json()["result_json"]["content_hash"] == expected_hash
 

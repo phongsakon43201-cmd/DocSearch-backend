@@ -200,13 +200,14 @@ class E1ReceiptInspectorAdapter:
     OCR ใบเสร็จเดินผ่าน OCR Router (typhoon_ocr บน GPU, EasyOCR บน CPU) ทำงานใน thread แยกไม่บล็อก event loop"""
 
     async def inspect(self, *, tenant_id: str, message_id: str, media_type: str, content: bytes,
-                      content_hash: str) -> dict:
+                      content_hash: str, submitted_by: str | None = None) -> dict:
         from . import receipts
 
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / f"{message_id}{_suffix(media_type, content)}"
             path.write_bytes(content)
-            r = await asyncio.to_thread(receipts.check, path, f"line:{message_id}", f"line:{message_id}", True, tenant_id)
+            submitter = submitted_by or f"line:{message_id}"
+            r = await asyncio.to_thread(receipts.check, path, submitter, submitter, True, tenant_id)
         return {**r, "tenant_id": tenant_id, "message_id": message_id, "media_type": media_type,
                 "content_hash": content_hash, "inspector": "e1_receipt_dedup_v3"}
 

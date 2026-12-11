@@ -20,7 +20,7 @@ class LineContentFetcher(Protocol):
 class ReceiptInspectorAdapter(Protocol):
     async def inspect(
         self, *, tenant_id: str, message_id: str, media_type: str,
-        content: bytes, content_hash: str,
+        content: bytes, content_hash: str, submitted_by: str | None = None,
     ) -> dict: ...
 
 
@@ -48,12 +48,13 @@ class StubReceiptInspectorAdapter:
 
     async def inspect(
         self, *, tenant_id: str, message_id: str, media_type: str,
-        content: bytes, content_hash: str,
+        content: bytes, content_hash: str, submitted_by: str | None = None,
     ) -> dict:
         return {
             "status": "INSPECTION_NOT_CONFIGURED", "tenant_id": tenant_id,
             "message_id": message_id, "media_type": media_type,
             "content_hash": content_hash,
+            "submitted_by": submitted_by,
         }
 
 
@@ -105,6 +106,7 @@ class LineWebhookService:
                     "created": created,
                     "tenant_id": tenant_id, "message_id": message_id,
                     "media_type": message["type"],
+                    "submitted_by": (event.get("source") or {}).get("userId"),
                 })
         return jobs
 
@@ -125,6 +127,7 @@ class LineWebhookService:
             result = await self._receipt_inspector.inspect(
                 tenant_id=job["tenant_id"], message_id=job["message_id"],
                 media_type=job["media_type"], content=content, content_hash=content_hash,
+                submitted_by=job.get("submitted_by"),
             )
             status, result_json, error_message = "COMPLETED", json.dumps(result), None
         except Exception as error:

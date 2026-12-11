@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 from datetime import date
+from dataclasses import dataclass
+from typing import Protocol, runtime_checkable
 
 from docguru_backend.duckdb_router import DuckDBRouter, TabularQueryAdapter, TabularQueryResult
 from docguru_backend.rerank_client import RerankClient, RerankerAdapter
@@ -19,6 +22,20 @@ class QueryTenantNotFound(Exception):
 ABSTENTION_ANSWER = "ไม่พบในเอกสาร"
 
 
+@dataclass(frozen=True)
+class GeneratedAnswer:
+    answer_text: str
+    a2ui_blocks: list[dict]
+
+
+@runtime_checkable
+class AnswerGeneratorAdapter(Protocol):
+    def generate(
+        self, question: str, ranked_chunks: list[dict], *,
+        system_prompt: str | None = None, answer_language: str | None = None,
+    ) -> GeneratedAnswer: ...
+
+
 class QueryService:
     def __init__(
         self,
@@ -27,11 +44,13 @@ class QueryService:
         *,
         reranker: RerankerAdapter | None = None,
         duckdb_router: TabularQueryAdapter | None = None,
+        answer_generator: AnswerGeneratorAdapter | None = None,
     ):
         self._pool = pool
         self._qdrant = qdrant_store
         self._reranker = reranker or RerankClient()
         self._duckdb = duckdb_router or DuckDBRouter()
+        self._answer_generator = answer_generator
 
     async def query(self, *, tenant_id, question, user_id=None, session_id=None,
                     user_roles=(), file_path_prefix=None, limit=10, threshold=None,
@@ -82,6 +101,17 @@ class QueryService:
             else:
                 answer = str(tabular_result)
                 answer_text = answer
+            sources = candidates[:limit]
+        elif self._answer_generator is not None:
+            generated = await asyncio.to_thread(
+                self._answer_generator.generate, question, candidates[:limit],
+                system_prompt=system_prompt, answer_language=answer_language,
+            )
+            if inspect.isawaitable(generated):
+                generated = await generated
+            answer = generated.answer_text
+            answer_text = generated.answer_text
+            a2ui_blocks = generated.a2ui_blocks
             sources = candidates[:limit]
         else:
             answer = candidates[0].get("chunk_text", "") if candidates else ABSTENTION_ANSWER
