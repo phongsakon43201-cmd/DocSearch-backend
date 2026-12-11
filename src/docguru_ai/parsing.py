@@ -1,6 +1,8 @@
 """ส่วนที่ 1–2: แยกท่อตามชนิดไฟล์ + OCR ไทยแบบสลับเอนจินได้
 
-  .docx .pptx .html .txt .md      -> MarkItDown
+  .docx .pptx                      -> MarkItDown
+  .html .htm                       -> MarkItDown or stdlib HTML text extraction
+  .txt .md                         -> UTF-8 text
   .pdf                             -> Docling (โครงสร้าง+ตาราง จาก text layer) และหน้าที่ไม่มี text layer
                                      หรือฟอนต์ไทยเสีย -> EasyOCR ทั้งหน้า (ไม่ผ่าน layout ของ Docling ซึ่งทำบรรทัดหาย)
   รูปภาพ                            -> EasyOCR ตรง
@@ -13,6 +15,7 @@ from __future__ import annotations
 import base64
 import io
 from dataclasses import dataclass, field
+from html.parser import HTMLParser
 from pathlib import Path
 
 from . import tables
@@ -32,6 +35,48 @@ class Parsed:
     markdown: str
     pages: int = 0
     tables: list[str] = field(default_factory=list)  # ชื่อตารางใน DuckDB
+
+
+class _HTMLTextExtractor(HTMLParser):
+    """Extract visible text from HTML when MarkItDown is unavailable."""
+
+    _BLOCK_TAGS = {"address", "article", "br", "div", "footer", "h1", "h2", "h3", "h4",
+                   "h5", "h6", "header", "li", "ol", "p", "section", "table", "td", "th", "tr", "ul"}
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.parts: list[str] = []
+        self._hidden_depth = 0
+
+    def handle_starttag(self, tag, _attrs):
+        if tag in {"script", "style"}:
+            self._hidden_depth += 1
+        elif tag in self._BLOCK_TAGS:
+            self.parts.append("\n")
+
+    def handle_endtag(self, tag):
+        if tag in {"script", "style"} and self._hidden_depth:
+            self._hidden_depth -= 1
+        elif tag in self._BLOCK_TAGS:
+            self.parts.append("\n")
+
+    def handle_data(self, data):
+        if not self._hidden_depth:
+            self.parts.append(data)
+
+    def text(self) -> str:
+        return " ".join("".join(self.parts).split())
+
+
+def _parse_html(path: Path) -> str:
+    try:
+        return fix_thai(_md().convert(str(path)).text_content or "")
+    except ModuleNotFoundError as error:
+        if error.name != "markitdown":
+            raise
+        extractor = _HTMLTextExtractor()
+        extractor.feed(path.read_text(encoding="utf-8-sig", errors="replace"))
+        return fix_thai(extractor.text())
 
 
 _markitdown = None
@@ -207,7 +252,11 @@ def parse(path: Path, doc_id: str, page_info=None) -> Parsed:
         return Parsed("duckdb", summary, tables=names)
     if ext in MARKDOWN:
         return Parsed("markdown", path.read_text(encoding="utf-8-sig"))
-    if ext in OFFICE:
+    if ext == ".txt":
+        return Parsed("text", fix_thai(path.read_text(encoding="utf-8-sig", errors="replace")))
+    if ext in {".html", ".htm"}:
+        return Parsed("html", _parse_html(path))
+    if ext in {".docx", ".pptx"}:
         return Parsed("markitdown", fix_thai(_md().convert(str(path)).text_content or ""))
     if ext == ".pst":
         return Parsed("pypff", parse_pst(path))

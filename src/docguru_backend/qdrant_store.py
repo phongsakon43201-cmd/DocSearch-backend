@@ -188,8 +188,6 @@ class QdrantStore:
                 )
             except EmbedderUnavailable:
                 raise
-            except (ImportError, ModuleNotFoundError) as error:
-                raise EmbedderUnavailable("Configured embedder is unavailable") from error
         if self.is_unchanged(tenant_id, doc_id, content_hash):
             self._deprecate_prior_versions(tenant_id, doc_id, version)
             return False

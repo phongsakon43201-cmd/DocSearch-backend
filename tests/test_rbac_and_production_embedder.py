@@ -175,7 +175,7 @@ async def test_upload_returns_503_and_rolls_back_quota_when_embedder_is_unavaila
             return False
 
         def index_document(self, **_kwargs):
-            raise EmbedderUnavailable("No module named FlagEmbedding")
+            raise ModuleNotFoundError("No module named FlagEmbedding", name="FlagEmbedding")
 
     app.state.storage._qdrant_store = UnavailableStore()
     response = await http.post(
@@ -197,6 +197,36 @@ async def test_upload_returns_503_and_rolls_back_quota_when_embedder_is_unavaila
     quota = (await http.get(f"/v1/tenants/{tenant_id}/quota", headers=auth(token))).json()
     assert quota["storage_used_bytes"] == 0
     assert quota["transactions"] == []
+
+
+@pytest.mark.asyncio
+async def test_upload_does_not_misreport_parser_module_error_as_embedder_unavailable(client):
+    app, http = client
+    tenant_id = "upload-parser-error"
+    await tenant(http, tenant_id)
+    token = await user(http, "upload-parser-error@example.test", tenant_id)
+
+    class MissingParserStore:
+        def index_document(self, **_kwargs):
+            raise ModuleNotFoundError("No module named markitdown", name="markitdown")
+
+    app.state.storage._qdrant_store = MissingParserStore()
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app, raise_app_exceptions=False), base_url="http://test"
+    ) as nonraising_client:
+        response = await nonraising_client.post(
+            f"/v1/tenants/{tenant_id}/documents",
+            data={"file_id": "memo"},
+            files={"file": ("memo.docx", b"hello", "text/plain")},
+            headers=auth(token),
+        )
+
+    assert response.status_code == 500
+    assert response.text == "Internal Server Error"
+    async with app.state.pool.acquire() as connection:
+        assert await connection.fetchval(
+            "SELECT count(*) FROM documents WHERE tenant_id=$1", tenant_id
+        ) == 0
 
 
 @pytest.mark.asyncio

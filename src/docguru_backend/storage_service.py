@@ -6,6 +6,7 @@ from pathlib import Path
 
 import asyncpg
 
+from docguru_backend.embeddings import EmbedderUnavailable
 from docguru_backend.qdrant_store import QdrantStore
 
 SUPPORTED_EXTENSIONS = frozenset({".txt", ".docx", ".csv", ".xlsx", ".pdf", ".pst", ".md", ".html", ".htm"})
@@ -202,16 +203,23 @@ class StorageService:
                         "CHARGE" if delta > 0 else "REFUND",
                     )
                 if self._qdrant_store is not None:
-                    await asyncio.to_thread(
-                        self._qdrant_store.index_document,
-                        tenant_id=tenant_id,
-                        doc_id=file_id,
-                        version=version,
-                        content_hash=content_hash,
-                        content=content,
-                        filename=filename,
-                        allowed_roles=allowed_roles or ["public"],
-                    )
+                    try:
+                        await asyncio.to_thread(
+                            self._qdrant_store.index_document,
+                            tenant_id=tenant_id,
+                            doc_id=file_id,
+                            version=version,
+                            content_hash=content_hash,
+                            content=content,
+                            filename=filename,
+                            allowed_roles=allowed_roles or ["public"],
+                        )
+                    except EmbedderUnavailable:
+                        raise
+                    except ModuleNotFoundError as error:
+                        if error.name != "FlagEmbedding":
+                            raise
+                        raise EmbedderUnavailable("Local embedding model is unavailable") from error
         return {
             "action": "EMBED_REQUIRED",
             "file_id": file_id,

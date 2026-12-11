@@ -2,6 +2,7 @@
 import duckdb
 import importlib.util
 import pytest
+from pathlib import Path
 
 from docguru_ai import index, parsing, tables
 from docguru_ai.config import settings
@@ -65,6 +66,16 @@ def test_md_routes_direct_and_keeps_heading_hierarchy(md_file):
     assert "การลา > ลาป่วย" in sick and "ลาพักร้อน" not in sick
 
 
+def test_txt_routes_as_utf8_text_without_markitdown(tmp_path):
+    path = tmp_path / "notes.txt"
+    path.write_bytes(b"\xef\xbb\xbfHello\xff text")
+
+    parsed = parsing.parse(path, "txt")
+
+    assert parsed.route == "text"
+    assert parsed.markdown == "Hello\ufffd text"
+
+
 # ---------------------------------------------------------------- html
 @pytest.mark.skipif(importlib.util.find_spec("markitdown") is None, reason="optional MarkItDown dependency is not installed")
 def test_html_keeps_table(html_file):
@@ -72,6 +83,28 @@ def test_html_keeps_table(html_file):
     assert p.route == "markitdown"
     assert "| Cloud | 35,000 |" in p.markdown.replace("  ", " ")
     assert "แพ็กเกจราคา" in p.markdown
+
+
+def test_html_falls_back_to_stdlib_when_markitdown_is_missing(tmp_path, monkeypatch):
+    path = tmp_path / "report.html"
+    path.write_text(
+        "<html><head><style>.private {display:none}</style></head><body>"
+        "<h1>Report &amp; figures</h1><p>Quarterly totals</p>"
+        "<script>secretData()</script></body></html>",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        parsing, "_md",
+        lambda: (_ for _ in ()).throw(ModuleNotFoundError("markitdown", name="markitdown")),
+    )
+
+    parsed = parsing.parse(path, "html")
+
+    assert parsed.route == "html"
+    assert "Report & figures" in parsed.markdown
+    assert "Quarterly totals" in parsed.markdown
+    assert "secretData" not in parsed.markdown
+    assert ".private" not in parsed.markdown
 
 
 
