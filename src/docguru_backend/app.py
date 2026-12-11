@@ -15,6 +15,7 @@ from fastapi import FastAPI, Response
 from qdrant_client import QdrantClient
 
 from docguru_backend.api import create_app
+from docguru_backend.embeddings import deterministic_dense_embedding, embedder_mode
 from docguru_backend.qdrant_store import DEFAULT_COLLECTION, QdrantStore
 from docguru_ai import contract as e1_contract
 from docguru_ai.adapters import (
@@ -38,9 +39,10 @@ def create_production_app() -> FastAPI:
     embedding_model = os.getenv("EMBEDDING_MODEL", "bge-m3")
     e1_settings.qdrant_url = qdrant_url
     e1_settings.qdrant_api_key = qdrant_api_key or ""
+    mode = embedder_mode()
     ingestion_adapter = E1DocumentIngestionAdapter()
     qdrant_client = QdrantClient(url=qdrant_url, api_key=qdrant_api_key)
-    def embed(text: str):
+    def vllm_embed(text: str):
         endpoint = embedding_url.rstrip("/")
         if not endpoint.endswith("/embeddings"):
             endpoint += "/embeddings" if endpoint.endswith("/v1") else "/v1/embeddings"
@@ -54,12 +56,16 @@ def create_production_app() -> FastAPI:
         response.raise_for_status()
         return response.json()["data"][0]["embedding"]
 
+    embed = deterministic_dense_embedding if mode == "deterministic" else (
+        vllm_embed if embedding_url else None
+    )
+    ingestion_adapter.embedder = embed
     qdrant_store = QdrantStore(
         qdrant_url,
         collection=collection,
         api_key=qdrant_api_key,
         client=qdrant_client,
-        embedder=embed if embedding_url else None,
+        embedder=embed,
         ingestion_adapter=ingestion_adapter,
         pretokenize=lambda text: e1_contract.pretokenize(text).split(),
     )

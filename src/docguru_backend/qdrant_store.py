@@ -7,6 +7,7 @@ from typing import Callable, Protocol, Sequence, runtime_checkable
 from qdrant_client import QdrantClient, models
 from qdrant_client.http.exceptions import UnexpectedResponse
 
+from docguru_backend.embeddings import EmbedderUnavailable
 from docguru_backend.contracts import (
     COLLECTION_NAME,
     DENSE_DIMENSIONS,
@@ -175,20 +176,25 @@ class QdrantStore:
         allowed_roles: Sequence[str] = ("public",),
     ) -> bool:
         if isinstance(self.ingestion_adapter, DocumentIndexingAdapter):
-            return self.ingestion_adapter.index_document(
-                tenant_id=tenant_id,
-                doc_id=doc_id,
-                version=version,
-                content_hash=content_hash,
-                content=content,
-                filename=filename,
-                allowed_roles=allowed_roles,
-            )
+            try:
+                return self.ingestion_adapter.index_document(
+                    tenant_id=tenant_id,
+                    doc_id=doc_id,
+                    version=version,
+                    content_hash=content_hash,
+                    content=content,
+                    filename=filename,
+                    allowed_roles=allowed_roles,
+                )
+            except EmbedderUnavailable:
+                raise
+            except (ImportError, ModuleNotFoundError) as error:
+                raise EmbedderUnavailable("Configured embedder is unavailable") from error
         if self.is_unchanged(tenant_id, doc_id, content_hash):
             self._deprecate_prior_versions(tenant_id, doc_id, version)
             return False
         if self.embedder is None:
-            raise RuntimeError("QdrantStore requires an embedder to index document content")
+            raise EmbedderUnavailable("No document embedder is configured")
 
         suffix = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
         routed_extensions = {"pdf", "xlsx", "docx", "csv", "md", "html", "htm"}
@@ -215,7 +221,12 @@ class QdrantStore:
             raise ValueError(f"Unsupported document type .{suffix}")
         if not text:
             text = " "
-        dense_vector = list(self.embedder(text))
+        try:
+            dense_vector = list(self.embedder(text))
+        except EmbedderUnavailable:
+            raise
+        except Exception as error:
+            raise EmbedderUnavailable("Configured embedder is unavailable") from error
         if len(dense_vector) != self.dense_size:
             raise ValueError(f"embedder must return {self.dense_size} dimensions")
         sparse_indices, sparse_values = build_sparse_bm25_vector(

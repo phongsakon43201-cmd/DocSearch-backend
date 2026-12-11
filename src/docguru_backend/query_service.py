@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 
 from docguru_backend.duckdb_router import DuckDBRouter, TabularQueryAdapter, TabularQueryResult
+from docguru_backend.embeddings import EmbedderUnavailable
 from docguru_backend.rerank_client import RerankClient, RerankerAdapter
 
 
@@ -16,10 +17,6 @@ class QueryQuotaExceeded(Exception):
 
 
 class QueryTenantNotFound(Exception):
-    pass
-
-
-class EmbedderUnavailable(Exception):
     pass
 
 

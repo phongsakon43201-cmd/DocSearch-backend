@@ -5,9 +5,16 @@ from types import SimpleNamespace
 import httpx
 import pytest
 import pytest_asyncio
+from qdrant_client import QdrantClient
 
 from docguru_backend.api import create_app
 from docguru_backend.app import create_production_app
+from docguru_backend.embeddings import (
+    EmbedderUnavailable,
+    deterministic_dense_embedding,
+)
+from docguru_backend.query_service import GeneratedAnswer, QueryService
+from docguru_backend.qdrant_store import QdrantStore
 
 
 @pytest_asyncio.fixture
@@ -156,7 +163,109 @@ async def test_query_returns_503_when_no_embedder_is_configured(client):
     assert unavailable.json() == {"error": "EMBEDDER_UNAVAILABLE"}
 
 
+@pytest.mark.asyncio
+async def test_upload_returns_503_and_rolls_back_quota_when_embedder_is_unavailable(client):
+    app, http = client
+    tenant_id = "upload-no-embedder"
+    await tenant(http, tenant_id)
+    token = await user(http, "upload-no-embedder@example.test", tenant_id)
+
+    class UnavailableStore:
+        def is_unchanged(self, *_args):
+            return False
+
+        def index_document(self, **_kwargs):
+            raise EmbedderUnavailable("No module named FlagEmbedding")
+
+    app.state.storage._qdrant_store = UnavailableStore()
+    response = await http.post(
+        f"/v1/tenants/{tenant_id}/documents",
+        data={"file_id": "memo"},
+        files={"file": ("memo.txt", b"hello", "text/plain")},
+        headers=auth(token),
+    )
+
+    assert response.status_code == 503
+    assert response.json() == {"error": "EMBEDDER_UNAVAILABLE"}
+    async with app.state.pool.acquire() as connection:
+        assert await connection.fetchval(
+            "SELECT count(*) FROM documents WHERE tenant_id=$1", tenant_id
+        ) == 0
+        assert await connection.fetchval(
+            "SELECT count(*) FROM document_versions WHERE tenant_id=$1", tenant_id
+        ) == 0
+    quota = (await http.get(f"/v1/tenants/{tenant_id}/quota", headers=auth(token))).json()
+    assert quota["storage_used_bytes"] == 0
+    assert quota["transactions"] == []
+
+
+@pytest.mark.asyncio
+async def test_deterministic_mode_supports_local_upload_query_and_quota_lifecycle(client):
+    app, http = client
+    tenant_id = "deterministic-lifecycle"
+    await tenant(http, tenant_id)
+    token = await user(http, "deterministic-lifecycle@example.test", tenant_id)
+
+    store = QdrantStore(
+        ":memory:", collection="deterministic-test", client=QdrantClient(":memory:"),
+        embedder=deterministic_dense_embedding,
+    )
+    store.initialize()
+    app.state.storage._qdrant_store = store
+
+    class Reranker:
+        threshold = 0.3
+
+        def rank(self, _question, candidates):
+            return [{**candidate, "score": 0.8} for candidate in candidates]
+
+        def abstains(self, candidates):
+            score = candidates[0]["score"] if candidates else 0.0
+            return score < self.threshold, score
+
+    class AnswerGenerator:
+        def generate(self, _question, _candidates, **_kwargs):
+            return GeneratedAnswer("พบข้อมูลในคู่มือ", [{"type": "markdown", "content": "พบข้อมูลในคู่มือ"}])
+
+    app.state.query = QueryService(
+        app.state.pool, store, reranker=Reranker(), answer_generator=AnswerGenerator()
+    )
+    upload_url = f"/v1/tenants/{tenant_id}/documents"
+    payload = "คู่มือพนักงาน: วันลาพักร้อน 12 วันต่อปี"
+    upload_args = {
+        "data": {"file_id": "handbook", "project_id": "hr"},
+        "files": {"file": ("handbook.txt", payload.encode(), "text/plain")},
+        "headers": auth(token),
+    }
+    first = await http.post(upload_url, **upload_args)
+    assert first.status_code == 201, first.text
+    assert (await http.post(upload_url, **upload_args)).status_code == 200
+    project_docs = await http.get(upload_url + "?project_id=hr", headers=auth(token))
+    assert [doc["file_id"] for doc in project_docs.json()["documents"]] == ["handbook"]
+
+    query = await http.post("/v1/query", json={
+        "tenant_id": tenant_id, "question": "วันลาพักร้อนมีกี่วัน?", "threshold": 0.3,
+    })
+    assert query.status_code == 200, query.text
+    assert query.json()["sources"][0]["doc_id"] == "handbook"
+    assert query.json()["a2ui_blocks"][0]["type"] == "markdown"
+
+    abstained = await http.post("/v1/query", json={
+        "tenant_id": tenant_id, "question": "คำถามที่ไม่เกี่ยวข้อง", "threshold": 1.0,
+    })
+    assert abstained.status_code == 200, abstained.text
+    assert abstained.json()["abstained"] is True
+    assert abstained.json()["answer"] == "ไม่พบในเอกสาร"
+
+    deleted = await http.delete(f"{upload_url}/handbook", headers=auth(token))
+    assert deleted.json() == {"deleted": True, "refunded_bytes": len(payload.encode())}
+    quota = (await http.get(f"/v1/tenants/{tenant_id}/quota", headers=auth(token))).json()
+    assert quota["storage_used_bytes"] == 0
+    assert [entry["kind"] for entry in quota["transactions"]] == ["CHARGE", "REFUND"]
+
+
 def test_production_app_uses_openai_compatible_vllm_embedder(monkeypatch):
+    monkeypatch.setenv("EMBEDDER_MODE", "vllm")
     monkeypatch.setenv("VLLM_EMBEDDING_URL", "http://vllm:8000/v1")
     monkeypatch.setenv("VLLM_API_KEY", "secret")
     monkeypatch.setenv("EMBEDDING_MODEL", "custom-bge")
@@ -178,3 +287,45 @@ def test_production_app_uses_openai_compatible_vllm_embedder(monkeypatch):
     assert calls[0][0] == "http://vllm:8000/v1/embeddings"
     assert calls[0][1]["json"] == {"model": "custom-bge", "input": "hello"}
     assert calls[0][1]["headers"] == {"Authorization": "Bearer secret"}
+
+
+def test_deterministic_mode_wires_cpu_embedder_into_upload_and_query(monkeypatch):
+    monkeypatch.setenv("EMBEDDER_MODE", "deterministic")
+    monkeypatch.delenv("VLLM_EMBEDDING_URL", raising=False)
+    app = create_production_app()
+
+    assert app.state.qdrant_store.embedder is deterministic_dense_embedding
+    assert app.state.qdrant_store.ingestion_adapter.embedder is deterministic_dense_embedding
+    vector = app.state.qdrant_store.embedder("คู่มือพนักงานวันลาพักร้อน")
+    assert len(vector) == 1024
+    assert vector == deterministic_dense_embedding("คู่มือพนักงานวันลาพักร้อน")
+    assert any(value != 0.0 for value in vector)
+
+
+def test_default_vllm_mode_fails_closed_without_embedding_url(monkeypatch):
+    monkeypatch.setenv("EMBEDDER_MODE", "vllm")
+    monkeypatch.delenv("VLLM_EMBEDDING_URL", raising=False)
+    app = create_production_app()
+
+    assert app.state.qdrant_store.embedder is None
+    assert app.state.qdrant_store.ingestion_adapter.embedder is None
+
+
+def test_qdrant_store_maps_unreachable_http_embedder_to_unavailable():
+    from docguru_backend.qdrant_store import QdrantStore
+
+    class Client:
+        pass
+
+    def unavailable(_text):
+        raise OSError("connection refused")
+
+    store = QdrantStore("http://unused", client=Client(), embedder=unavailable)
+    store.is_unchanged = lambda *_args: False
+    store.client.upsert = lambda *_args, **_kwargs: None
+
+    with pytest.raises(EmbedderUnavailable):
+        store.index_document(
+            tenant_id="tenant", doc_id="memo", version=1, content_hash="hash",
+            content=b"body", filename="memo.txt",
+        )

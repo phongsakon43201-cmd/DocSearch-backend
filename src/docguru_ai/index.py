@@ -13,6 +13,11 @@ from dataclasses import dataclass
 
 from qdrant_client import QdrantClient, models
 
+from docguru_backend.embeddings import (
+    EmbedderUnavailable,
+    deterministic_dense_embedding,
+    embedder_mode,
+)
 from . import contract as C
 from .config import settings
 
@@ -90,8 +95,17 @@ def reranker():
 
 
 def encode_dense(texts: list[str], max_length: int = 1024):
-    return embedder().encode(texts, return_dense=True, return_sparse=False, batch_size=8,
-                             max_length=max_length)["dense_vecs"]
+    if embedder_mode() == "deterministic":
+        import numpy as np
+
+        return np.asarray([deterministic_dense_embedding(text) for text in texts], dtype=float)
+    try:
+        return embedder().encode(texts, return_dense=True, return_sparse=False, batch_size=8,
+                                 max_length=max_length)["dense_vecs"]
+    except EmbedderUnavailable:
+        raise
+    except Exception as error:
+        raise EmbedderUnavailable("Configured local embedder is unavailable") from error
 
 
 def bm25_sparse(text: str) -> models.SparseVector:
@@ -160,16 +174,25 @@ def build_payload(*, tenant_id: str, doc_id: str, content_hash: str, version: in
 
 
 def index_doc(doc_id: str, source: str, version: int, groups: list[str], markdown: str, content_hash: str = "",
-              tenant_id: str | None = None) -> int:
+              tenant_id: str | None = None, dense_embedder=None) -> int:
     tenant_id = tenant_id or settings.tenant_id
     pieces = chunk_pages(markdown)
     if not pieces:
         return 0
-    dense = encode_dense([t for _, _, t in pieces])
+    if dense_embedder is None:
+        dense = encode_dense([t for _, _, t in pieces])
+    else:
+        try:
+            dense = [dense_embedder(t) for _, _, t in pieces]
+        except EmbedderUnavailable:
+            raise
+        except Exception as error:
+            raise EmbedderUnavailable("Configured embedder is unavailable") from error
     points = [
         models.PointStruct(
             id=str(uuid.uuid5(POINT_NAMESPACE, f"{tenant_id}\0{doc_id}\0{version}\0{i}")),
-            vector={C.DENSE: dense[i].tolist(), C.BM25: bm25_sparse(t)},
+            vector={C.DENSE: dense[i].tolist() if hasattr(dense[i], "tolist") else list(dense[i]),
+                    C.BM25: bm25_sparse(t)},
             payload=build_payload(tenant_id=tenant_id, doc_id=doc_id, content_hash=content_hash, version=version,
                                   groups=groups, source=source, page_number=p, chunk_text=t))
         for i, (p, _, t) in enumerate(pieces)

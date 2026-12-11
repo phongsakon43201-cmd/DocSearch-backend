@@ -604,6 +604,8 @@ def create_app(
             return JSONResponse(status_code=404, content={"error": "TENANT_NOT_FOUND"})
         except QuotaExceeded:
             return JSONResponse(status_code=413, content={"error": "STORAGE_QUOTA_EXCEEDED"})
+        except EmbedderUnavailable:
+            return JSONResponse(status_code=503, content={"error": "EMBEDDER_UNAVAILABLE"})
         except OverflowError as error:
             return JSONResponse(status_code=413, content={"error": str(error)})
         except ValueError as error:

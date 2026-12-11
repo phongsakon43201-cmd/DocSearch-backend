@@ -141,6 +141,9 @@ class E1DocumentIngestionAdapter:
     เขียนลง docsearch_prod ด้วย payload 10 ฟิลด์ — ลายเซ็นเดียวกับ QdrantStore.index_document (keyword-only)
     คืน False ถ้าเอกสารเดิม (doc_id + content_hash) ถูกนำเข้าแล้ว เหมือน is_unchanged() ของ E2"""
 
+    def __init__(self, embedder: Callable[[str], list[float]] | None = None):
+        self.embedder = embedder
+
     def parse(self, filename: str, content: bytes) -> str:
         """Implement E2's DocumentIngestionAdapter parser seam for QdrantStore."""
         parsed = self._parse_content(filename, content, Path(filename).stem)
@@ -168,9 +171,12 @@ class E1DocumentIngestionAdapter:
     def index_document(self, *, tenant_id: str, doc_id: str, version: int, content_hash: str, content: bytes,
                        filename: str, allowed_roles=("public",)) -> bool:
         from . import index, parsing, tables
+        from docguru_backend.embeddings import EmbedderUnavailable, embedder_mode
 
         if self.is_unchanged(tenant_id, doc_id, content_hash):
             return False
+        if self.embedder is None and embedder_mode() == "vllm":
+            raise EmbedderUnavailable("No document embedder is configured")
         ext = Path(filename).suffix.lower()
         if ext not in parsing.SUPPORTED:
             raise ValueError(f"ไม่รองรับไฟล์ {ext} ({filename})")
@@ -180,7 +186,7 @@ class E1DocumentIngestionAdapter:
             tables.register(parsed.tables, doc_id, filename, groups)
         self.last_route = parsed.route
         n = index.index_doc(doc_id, Path(filename).name, version, groups, parsed.markdown, content_hash=content_hash,
-                            tenant_id=tenant_id)
+                            tenant_id=tenant_id, dense_embedder=self.embedder)
         return n > 0
 
 
