@@ -135,7 +135,16 @@ def describe(table: str, sample_rows: int = 3) -> str:
         cols = con.execute(f'DESCRIBE "{table}"').fetchall()
         df = con.execute(f'SELECT * FROM "{table}" LIMIT {int(sample_rows)}').fetchdf()
     lines = [f'ตาราง "{table}"', "คอลัมน์ (ชื่อ : ชนิด):"] + [f'  "{c[0]}" : {c[1]}' for c in cols]
-    return "\n".join(lines) + f"\nตัวอย่าง {len(df)} แถวแรก:\n" + df.to_markdown(index=False)
+    def cell(value) -> str:
+        return "" if pd.isna(value) else str(value).replace("|", "\\|").replace("\n", " ")
+
+    columns = [cell(column) for column in df.columns]
+    rows = [[cell(value) for value in row] for row in df.itertuples(index=False, name=None)]
+    markdown = "\n".join(
+        ["| " + " | ".join(columns) + " |", "|" + "---|" * len(columns)]
+        + ["| " + " | ".join(row) + " |" for row in rows]
+    )
+    return "\n".join(lines) + f"\nตัวอย่าง {len(df)} แถวแรก:\n" + markdown
 
 
 def run_readonly(sql: str, allowed_tables: list[str], limit: int = 200) -> tuple[list[str], list[list]]:

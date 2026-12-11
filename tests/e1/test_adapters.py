@@ -1,6 +1,28 @@
-﻿"""E1TabularQueryAdapter (ส่วนที่ไม่ต้องใช้ LLM) และการแบ่งชิ้นตามหน้า (page_number ใน payload)"""
+"""E1TabularQueryAdapter (ส่วนที่ไม่ต้องใช้ LLM) และการแบ่งชิ้นตามหน้า (page_number ใน payload)"""
 from docguru_ai import index, tables
 from docguru_ai.adapters import E1TabularQueryAdapter
+
+
+def test_csv_query_returns_answer_and_a2ui_table_without_optional_tabulate(tmp_path, monkeypatch):
+    csv_path = tmp_path / "people.csv"
+    csv_path.write_text("name\nA\nB\n", encoding="utf-8")
+    names, _ = tables.load_tabular(csv_path, "csvquery01")
+    tables.register(names, "csvquery01", csv_path.name, ["*"])
+    monkeypatch.setattr(
+        "docguru_ai.llm.chat_json",
+        lambda *_args, **_kwargs: ({"sql": f'SELECT name FROM "{names[0]}"', "chart": False}, {}),
+    )
+
+    result = E1TabularQueryAdapter().answer(
+        "list the names", [{"doc_id": "csvquery01", "file_path": str(csv_path)}],
+    )
+
+    assert result.answer_text == "name: A; name: B"
+    assert result.a2ui_blocks == [
+        {"type": "markdown", "markdown": "name: A; name: B"},
+        {"type": "table", "columns": ["name"], "rows": [["A"], ["B"]],
+         "fallback_markdown": "| name |\n|---|\n| A |\n| B |"},
+    ]
 
 
 def test_is_tabular_by_extension_or_loaded_tables(thai_financial_xlsx):
