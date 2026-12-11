@@ -204,7 +204,7 @@ TOTAL_STAGES=6
 
 # Caller-scope values used by ask/ask_secret/write_env.
 local AUTH_TOKEN_SECRET POSTGRES_PASSWORD EMBEDDER_MODE VLLM_EMBEDDING_URL HF_TOKEN
-local VLLM_API_KEY CORS_ALLOW_ORIGINS DOMAIN TLS_MODE TLS_CERT_FILE TLS_KEY_FILE
+local VLLM_API_KEY LLM_MODEL CORS_ALLOW_ORIGINS DOMAIN TLS_MODE TLS_CERT_FILE TLS_KEY_FILE
 local HTTP_PORT HTTPS_PORT LINE_CHANNEL_SECRET LINE_CHANNEL_ACCESS_TOKEN
 local frontend_origin generated_secret backend_origin
 
@@ -264,11 +264,14 @@ ask_secret HF_TOKEN "HF_TOKEN (Read token):"
 write_env HF_TOKEN "$HF_TOKEN"
 unset HF_TOKEN
 
-stage "Optional cloud LLM configuration"
-say "This repository has no LLM_API_KEY or LLM_BASE_URL setting, so cloud LLM credentials cannot be configured here."
-say "LLM_MODEL is the local vLLM model path; VLLM_API_KEY is for the vLLM embedding endpoint, not a cloud provider."
-say "The supported setup is local vLLM. Confirm to continue without adding cloud LLM settings."
-confirm "Continue with the repository's local vLLM configuration?" || { warn "Resolve cloud LLM configuration outside this wizard."; return 1; }
+stage "Local chat model and cloud LLM availability"
+say "This repository configures the local vLLM chat model with LLM_MODEL."
+say "It has no LLM_API_KEY or LLM_BASE_URL settings; VLLM_API_KEY applies only to the embedding endpoint."
+confirm "Continue with local vLLM (cloud LLM settings are unsupported)?" || { warn "Configure cloud LLM integration outside this wizard."; return 1; }
+ask LLM_MODEL "LLM_MODEL [/models/typhoon2.5-qwen3-30b-a3b]:"
+LLM_MODEL="${LLM_MODEL:-/models/typhoon2.5-qwen3-30b-a3b}"
+[[ -n "$LLM_MODEL" ]] || { warn "LLM_MODEL cannot be empty."; return 1; }
+write_env LLM_MODEL "$LLM_MODEL"
 
 stage "Frontend CORS and public backend address"
 say "Set CORS_ALLOW_ORIGINS to the frontend's browser origin (scheme and host, with any port; no path or trailing slash)."
