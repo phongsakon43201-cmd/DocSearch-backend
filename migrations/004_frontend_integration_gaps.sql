@@ -41,7 +41,7 @@ CREATE TABLE IF NOT EXISTS project_settings (
     system_prompt TEXT NOT NULL DEFAULT '',
     answer_language TEXT NOT NULL DEFAULT 'en',
     top_k INTEGER NOT NULL DEFAULT 10 CHECK (top_k BETWEEN 1 AND 100),
-    threshold DOUBLE PRECISION NOT NULL DEFAULT 0.01 CHECK (threshold BETWEEN 0 AND 1),
+    threshold DOUBLE PRECISION NOT NULL DEFAULT 0.30 CHECK (threshold BETWEEN 0 AND 1),
     memory_enabled BOOLEAN NOT NULL DEFAULT FALSE,
     memory_turns INTEGER NOT NULL DEFAULT 0 CHECK (memory_turns >= 0),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()

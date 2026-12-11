@@ -118,7 +118,6 @@ def test_sparse_bm25_vector_deduplicates_token_ids_consistently():
     text = "Tea TEA coffee"
     expected = build_sparse_bm25_vector(text)
     assert expected == build_sparse_bm25_vector("tea tea coffee")
-    assert QdrantStore.sparse_query_vectors(text) == expected
 
     class Client:
         def count(self, *_args, **_kwargs):
@@ -134,6 +133,7 @@ def test_sparse_bm25_vector_deduplicates_token_ids_consistently():
     store = QdrantStore(
         "http://unused", embedder=lambda _text: [0.0] * 1024, client=client
     )
+    assert store.sparse_query_vectors(text) == expected
     store.index_document(
         tenant_id="tenant", doc_id="doc", version=1, content_hash="hash",
         content=text.encode(), filename="doc.txt",

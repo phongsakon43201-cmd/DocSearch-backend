@@ -303,5 +303,6 @@ def migration_sql() -> str:
             "002_query_metering_chat_history.sql",
             "003_line_webhook_api_keys.sql",
             "004_frontend_integration_gaps.sql",
+            "005_calibrate_abstention_threshold.sql",
         )
     )

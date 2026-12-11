@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import date
 
-from docguru_backend.duckdb_router import DuckDBRouter, TabularQueryAdapter
+from docguru_backend.duckdb_router import DuckDBRouter, TabularQueryAdapter, TabularQueryResult
 from docguru_backend.rerank_client import RerankClient, RerankerAdapter
 
 
@@ -64,14 +65,27 @@ class QueryService:
         effective_threshold = threshold if threshold is not None else self._reranker.threshold
         if threshold is not None:
             abstained = top_score < effective_threshold
+        a2ui_blocks = None
         if abstained:
             answer = ABSTENTION_ANSWER
+            answer_text = answer
             sources = []
         elif candidates and self._duckdb.is_tabular(question, candidates):
-            answer = await asyncio.to_thread(self._duckdb.answer, question, candidates)
+            tabular_result = await asyncio.to_thread(self._duckdb.answer, question, candidates)
+            if isinstance(tabular_result, TabularQueryResult):
+                answer = tabular_result.answer_text
+                answer_text = tabular_result.answer_text
+                a2ui_blocks = tabular_result.a2ui_blocks
+            elif isinstance(tabular_result, dict):
+                answer = tabular_result
+                answer_text = json.dumps(tabular_result, ensure_ascii=False)
+            else:
+                answer = str(tabular_result)
+                answer_text = answer
             sources = candidates[:limit]
         else:
             answer = candidates[0].get("chunk_text", "") if candidates else ABSTENTION_ANSWER
+            answer_text = answer
             abstained = not bool(candidates)
             if abstained:
                 sources = []
@@ -79,7 +93,7 @@ class QueryService:
                 sources = candidates[:limit]
         await self._debit_and_log(
             tenant_id=tenant_id, user_id=user_id, session_id=session_id,
-            question=question, answer=answer, abstained=abstained, project_id=project_id,
+            question=question, answer=answer_text, abstained=abstained, project_id=project_id,
             top_score=top_score, threshold=effective_threshold, quota=quota,
         )
         response = {
@@ -89,6 +103,8 @@ class QueryService:
             "threshold": effective_threshold,
             "sources": sources,
         }
+        if a2ui_blocks is not None:
+            response["a2ui_blocks"] = a2ui_blocks
         if project_id is not None:
             response["project_id"] = project_id
             response["settings"] = {

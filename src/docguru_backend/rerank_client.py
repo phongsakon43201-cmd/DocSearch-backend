@@ -15,7 +15,7 @@ class RerankerAdapter(Protocol):
 class RerankClient:
     """Apply the configured confidence gate to ranked retrieval candidates."""
 
-    def __init__(self, threshold: float = 0.0):
+    def __init__(self, threshold: float = 0.30):
         if not 0 <= threshold <= 1:
             raise ValueError("threshold must be between zero and one")
         self.threshold = threshold

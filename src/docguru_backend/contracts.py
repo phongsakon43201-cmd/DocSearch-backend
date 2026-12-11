@@ -4,7 +4,7 @@ import hashlib
 import json
 from collections import Counter
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from pydantic import BaseModel
 
@@ -44,11 +44,14 @@ class DocSearchChunkPayload(BaseModel):
     pageindex_doc_id: str
 
 
-def build_sparse_bm25_vector(text: str) -> tuple[list[int], list[float]]:
+def build_sparse_bm25_vector(
+    text: str, *, pretokenize: Callable[[str], list[str]] | None = None
+) -> tuple[list[int], list[float]]:
     """Build language-neutral sparse token IDs and term frequencies."""
+    tokenize = pretokenize or (lambda value: value.split())
     counts = Counter(
         int.from_bytes(hashlib.sha1(token.encode("utf-8")).digest()[:4], "big")
-        for token in text.lower().split()
+        for token in (part.lower() for part in tokenize(text))
     )
     indices = sorted(counts)
     return indices, [float(counts[index]) for index in indices]
@@ -72,7 +75,7 @@ def build_docsearch_prod_contract() -> dict[str, Any]:
             "modifier": SPARSE_MODIFIER,
             "indices": "list[int] uint32 token IDs",
             "values": "list[float] term frequencies / weights",
-            "tokenization": "Whitespace-split, lowercased, language-neutral tokens; compatible with Engineer 1 ingest_qdrant.py.",
+            "tokenization": "Pluggable pretokenize(text) -> list[str] hook; defaults to whitespace split, lowercases tokens, and can use a PyThaiNLP-compatible tokenizer shared with Engineer 1.",
             "token_id": "First 32 bits of SHA-1 over each UTF-8 token, interpreted big-endian.",
         },
         "payload_indexes": list(PAYLOAD_INDEX_SPECS),

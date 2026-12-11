@@ -128,7 +128,7 @@ def create_app(
     database_url: str,
     qdrant_store: QdrantStore | None = None,
     *,
-    rerank_threshold: float = 0.01,
+    rerank_threshold: float = 0.30,
     line_content_fetcher: LineContentFetcher | None = None,
     receipt_inspector: ReceiptInspectorAdapter | None = None,
     rate_limiter: RateLimiter | None = None,

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import uuid
 from contextvars import ContextVar
-from typing import Callable, Sequence
+from typing import Callable, Protocol, Sequence, runtime_checkable
 
 from qdrant_client import QdrantClient, models
 from qdrant_client.http.exceptions import UnexpectedResponse
@@ -23,6 +23,11 @@ DEFAULT_COLLECTION = COLLECTION_NAME
 _POINT_NAMESPACE = uuid.UUID("b118b663-c564-4d1e-ae07-486723e0e756")
 
 
+@runtime_checkable
+class DocumentIngestionAdapter(Protocol):
+    def parse(self, filename: str, content: bytes) -> str: ...
+
+
 class QdrantStore:
     """Own collection setup, idempotent chunk indexing, and authorized search."""
 
@@ -34,11 +39,15 @@ class QdrantStore:
         dense_size: int = DENSE_DIMENSIONS,
         api_key: str | None = None,
         embedder: Callable[[str], Sequence[float]] | None = None,
+        pretokenize: Callable[[str], list[str]] | None = None,
+        ingestion_adapter: "DocumentIngestionAdapter | None" = None,
         client: QdrantClient | None = None,
     ) -> None:
         self.collection = collection
         self.dense_size = dense_size
         self.embedder = embedder
+        self.pretokenize = pretokenize
+        self.ingestion_adapter = ingestion_adapter
         self.client = client or QdrantClient(url=url, api_key=api_key)
         self._route_affinity: ContextVar[str | None] = ContextVar(
             "qdrant_route_affinity", default=None
@@ -163,13 +172,37 @@ class QdrantStore:
         if self.embedder is None:
             raise RuntimeError("QdrantStore requires an embedder to index document content")
 
-        text = content.decode("utf-8", errors="replace").strip()
+        suffix = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
+        routed_extensions = {"pdf", "xlsx", "docx", "csv", "md", "html", "htm"}
+        image_extensions = {
+            "png", "jpg", "jpeg", "tif", "tiff", "webp", "bmp", "gif",
+            "svg", "heic", "heif", "avif",
+        }
+        if suffix in routed_extensions or suffix in image_extensions:
+            if self.ingestion_adapter is not None:
+                text = self.ingestion_adapter.parse(filename, content).strip()
+            elif suffix in {"csv", "md", "html", "htm"}:
+                # These are text-backed formats; strict decoding keeps mock/plain-text uploads usable.
+                try:
+                    text = content.decode("utf-8").strip()
+                except UnicodeDecodeError as error:
+                    raise RuntimeError(
+                        f"DocumentIngestionAdapter is required to parse .{suffix} documents"
+                    ) from error
+            else:
+                raise RuntimeError(f"DocumentIngestionAdapter is required to parse .{suffix} documents")
+        elif suffix in {"", "txt", "text"}:
+            text = content.decode("utf-8", errors="replace").strip()
+        else:
+            raise ValueError(f"Unsupported document type .{suffix}")
         if not text:
             text = " "
         dense_vector = list(self.embedder(text))
         if len(dense_vector) != self.dense_size:
             raise ValueError(f"embedder must return {self.dense_size} dimensions")
-        sparse_indices, sparse_values = build_sparse_bm25_vector(text)
+        sparse_indices, sparse_values = build_sparse_bm25_vector(
+            text, pretokenize=self.pretokenize
+        )
         sparse_vector = models.SparseVector(
             indices=sparse_indices, values=sparse_values
         )
@@ -272,9 +305,8 @@ class QdrantStore:
             with_payload=True,
         )
 
-    @staticmethod
-    def sparse_query_vectors(text: str) -> tuple[list[int], list[float]]:
-        return build_sparse_bm25_vector(text)
+    def sparse_query_vectors(self, text: str) -> tuple[list[int], list[float]]:
+        return build_sparse_bm25_vector(text, pretokenize=self.pretokenize)
 
     def hybrid_search_rrf(
         self,

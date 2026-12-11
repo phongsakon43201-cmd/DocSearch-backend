@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import csv
+from dataclasses import dataclass
+import json
 import tempfile
 from pathlib import Path
 from typing import Protocol, runtime_checkable
@@ -8,11 +10,28 @@ from typing import Protocol, runtime_checkable
 import duckdb
 
 
+@dataclass(frozen=True)
+class TabularQueryResult:
+    answer_text: str
+    a2ui_blocks: list[dict] | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.answer_text, str):
+            raise ValueError("answer_text must be text")
+        if self.a2ui_blocks is not None:
+            if not isinstance(self.a2ui_blocks, list):
+                raise ValueError("a2ui_blocks must be a JSON list")
+            try:
+                json.dumps(self.a2ui_blocks, ensure_ascii=False, allow_nan=False)
+            except (TypeError, ValueError) as error:
+                raise ValueError("a2ui_blocks must contain pure JSON values") from error
+
+
 @runtime_checkable
 class TabularQueryAdapter(Protocol):
     def is_tabular(self, question: str, sources: list[dict]) -> bool: ...
 
-    def answer(self, question: str, sources: list[dict]) -> str: ...
+    def answer(self, question: str, sources: list[dict]) -> str | dict | TabularQueryResult: ...
 
 
 class DuckDBRouter:

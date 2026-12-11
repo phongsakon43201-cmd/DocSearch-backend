@@ -28,7 +28,7 @@
     "modifier": "idf",
     "indices": "list[int] uint32 token IDs",
     "values": "list[float] term frequencies / weights",
-    "tokenization": "Whitespace-split, lowercased, language-neutral tokens; compatible with Engineer 1 ingest_qdrant.py.",
+    "tokenization": "Pluggable pretokenize(text) -> list[str] hook; defaults to whitespace split, lowercases tokens, and can use a PyThaiNLP-compatible tokenizer shared with Engineer 1.",
     "token_id": "First 32 bits of SHA-1 over each UTF-8 token, interpreted big-endian."
   },
   "payload_indexes": [
