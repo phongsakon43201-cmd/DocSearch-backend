@@ -19,6 +19,10 @@ class QueryTenantNotFound(Exception):
     pass
 
 
+class EmbedderUnavailable(Exception):
+    pass
+
+
 ABSTENTION_ANSWER = "ไม่พบในเอกสาร"
 
 
@@ -58,10 +62,13 @@ class QueryService:
                     memory_enabled=None, memory_turns=None):
         quota = await self._precheck_quota(tenant_id)
         if self._qdrant is None:
-            raise RuntimeError("Qdrant query adapter is not configured")
+            raise EmbedderUnavailable("No query embedder is configured")
         if self._qdrant.embedder is None:
-            raise RuntimeError("QdrantStore requires an embedder to query documents")
-        dense = await asyncio.to_thread(self._qdrant.embedder, question)
+            raise EmbedderUnavailable("No embedder is configured")
+        try:
+            dense = await asyncio.to_thread(self._qdrant.embedder, question)
+        except Exception as error:
+            raise EmbedderUnavailable("Configured embedder is unavailable") from error
         sparse_indices, sparse_values = self._qdrant.sparse_query_vectors(question)
         affinity = session_id or user_id
         result = await asyncio.to_thread(

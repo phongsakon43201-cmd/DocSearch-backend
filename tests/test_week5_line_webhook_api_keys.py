@@ -62,6 +62,7 @@ class FakeReceiptInspector:
 @pytest_asyncio.fixture
 async def live_app(monkeypatch):
     monkeypatch.setenv("LINE_CHANNEL_SECRET", CHANNEL_SECRET)
+    monkeypatch.setenv("AUTH_TOKEN_SECRET", "week-five-tests-secret-with-enough-entropy")
     fetcher = FakeContentFetcher()
     inspector = FakeReceiptInspector()
     app = create_app(DATABASE_URL, line_content_fetcher=fetcher,
@@ -84,6 +85,12 @@ async def create_tenant(client, tenant_id: str) -> None:
         "tenant_id": tenant_id, "storage_limit_bytes": 1_000_000,
     })
     assert response.status_code == 201, response.text
+    signup = await client.post("/v1/auth/signup", json={
+        "email": f"{tenant_id}@example.test", "password": "correct horse battery staple",
+        "tenant_id": tenant_id,
+    })
+    assert signup.status_code == 201, signup.text
+    client.headers.update({"Authorization": f"Bearer {signup.json()['access_token']}"})
 
 
 @pytest.mark.asyncio

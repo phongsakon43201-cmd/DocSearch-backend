@@ -22,7 +22,8 @@ DENSE = [1.0, *([0.0] * 1023)]
 
 
 @pytest_asyncio.fixture
-async def live_stack():
+async def live_stack(monkeypatch):
+    monkeypatch.setenv("AUTH_TOKEN_SECRET", "qdrant-live-tests-secret-with-enough-entropy")
     client = QdrantClient(url=QDRANT_URL)
     if client.collection_exists(COLLECTION):
         client.delete_collection(COLLECTION)
@@ -53,6 +54,12 @@ async def create_tenant(client, tenant_id: str):
         "/v1/tenants", json={"tenant_id": tenant_id, "storage_limit_bytes": 1_000_000}
     )
     assert response.status_code == 201, response.text
+    signup = await client.post("/v1/auth/signup", json={
+        "email": f"{tenant_id}@example.test", "password": "correct horse battery staple",
+        "tenant_id": tenant_id,
+    })
+    assert signup.status_code == 201, signup.text
+    client.headers.update({"Authorization": f"Bearer {signup.json()['access_token']}"})
 
 
 async def upload(client, tenant_id: str, doc_id: str, content: bytes):

@@ -1,5 +1,6 @@
 ﻿import asyncio
 import os
+import uuid
 
 import httpx
 import pytest
@@ -9,7 +10,8 @@ from docguru_backend.api import create_app
 
 
 @pytest_asyncio.fixture
-async def client():
+async def client(monkeypatch):
+    monkeypatch.setenv("AUTH_TOKEN_SECRET", "storage-tests-secret-with-enough-entropy")
     database_url = os.getenv(
         "DATABASE_URL", "postgresql://docguru:docguru_local@localhost:5432/docguru"
     )
@@ -30,6 +32,12 @@ async def create_tenant(client: httpx.AsyncClient, tenant_id: str, limit: int = 
         "/v1/tenants", json={"tenant_id": tenant_id, "storage_limit_bytes": limit}
     )
     assert response.status_code == 201, response.text
+    signup = await client.post("/v1/auth/signup", json={
+        "email": f"{tenant_id}@example.test", "password": "correct horse battery staple",
+        "tenant_id": tenant_id,
+    })
+    assert signup.status_code == 201, signup.text
+    client.headers.update({"Authorization": f"Bearer {signup.json()['access_token']}"})
     return response.json()
 
 
@@ -101,6 +109,10 @@ async def test_smaller_replacement_refunds_only_the_size_delta(client):
 
 @pytest.mark.asyncio
 async def test_missing_tenant_and_document_return_404(client):
+    signup = await client.post("/v1/auth/signup", json={
+        "email": f"missing-{uuid.uuid4().hex}@example.test", "password": "correct horse battery staple",
+    })
+    client.headers.update({"Authorization": f"Bearer {signup.json()['access_token']}"})
     missing_tenant = await client.get("/v1/tenants/absent/quota")
     assert missing_tenant.status_code == 404
     assert missing_tenant.json()["error"] == "TENANT_NOT_FOUND"

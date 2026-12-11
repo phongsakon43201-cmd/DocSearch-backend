@@ -37,6 +37,7 @@ from docguru_backend.storage_service import (
     migration_sql,
 )
 from docguru_backend.query_service import (
+    EmbedderUnavailable,
     AnswerGeneratorAdapter,
     QueryQuotaExceeded,
     QueryService,
@@ -214,6 +215,9 @@ def create_app(
             raise HTTPException(status_code=401, detail="INVALID_BEARER_TOKEN")
         return dict(user)
 
+    async def current_user(authorization: Annotated[str | None, Header()] = None):
+        return await authenticated_user(authorization)
+
     async def tenant_membership(tenant_id: str, user: dict):
         async with app.state.pool.acquire() as connection:
             member = await connection.fetchrow(
@@ -228,6 +232,12 @@ def create_app(
         if member is None:
             raise HTTPException(status_code=403, detail="TENANT_ACCESS_DENIED")
         return member["role"]
+
+    async def require_tenant_role(tenant_id: str, user: dict, roles: set[str] | None = None):
+        role = await tenant_membership(tenant_id, user)
+        if roles is not None and role not in roles:
+            raise HTTPException(status_code=403, detail="TENANT_ROLE_FORBIDDEN")
+        return role
 
     @app.post("/v1/auth/signup", status_code=201)
     async def signup(request: SignupRequest):
@@ -296,22 +306,25 @@ def create_app(
     @app.get("/v1/tenants/{tenant_id}/documents")
     async def list_documents(tenant_id: str, limit: int = Query(default=50, ge=1, le=500),
                              offset: int = Query(default=0, ge=0),
-                             authorization: Annotated[str | None, Header()] = None):
-        user = await authenticated_user(authorization)
-        await tenant_membership(tenant_id, user)
+                             project_id: str | None = None,
+                             user: dict = Depends(current_user)):
+        await require_tenant_role(tenant_id, user)
         async with app.state.pool.acquire() as connection:
             quota = await connection.fetchrow(
                 "SELECT storage_used_bytes,storage_limit_bytes FROM tenant_quotas WHERE tenant_id=$1", tenant_id
             )
             rows = await connection.fetch(
                 """SELECT file_id,filename,size_bytes,current_version,content_hash,
+                          project_id,
                           allowed_roles,updated_at FROM documents
-                   WHERE tenant_id=$1 AND is_deleted=FALSE ORDER BY updated_at DESC,file_id
-                   LIMIT $2 OFFSET $3""", tenant_id, limit, offset
+                   WHERE tenant_id=$1 AND is_deleted=FALSE
+                     AND ($2::text IS NULL OR project_id=$2)
+                   ORDER BY updated_at DESC,file_id LIMIT $3 OFFSET $4""", tenant_id, project_id, limit, offset
             )
         return {"documents": [{"file_id": r["file_id"], "filename": r["filename"],
                                "size_bytes": r["size_bytes"], "file_version": r["current_version"],
                                "content_hash": r["content_hash"].strip(),
+                               "project_id": r["project_id"],
                                "allowed_roles": r["allowed_roles"], "updated_at": r["updated_at"]}
                               for r in rows], **dict(quota)}
 
@@ -558,7 +571,9 @@ def create_app(
         file: UploadFile = File(...),
         allowed_roles: list[str] = Form(default=["public"]),
         project_id: str | None = Form(default=None),
+        user: dict = Depends(current_user),
     ):
+        await require_tenant_role(tenant_id, user, {"owner", "admin", "manager"})
         content = await file.read(MAX_UPLOAD_BYTES + 1)
         if len(content) > MAX_UPLOAD_BYTES:
             return JSONResponse(status_code=413, content={"error": "UPLOAD_TOO_LARGE"})
@@ -582,7 +597,8 @@ def create_app(
         )
 
     @app.delete("/v1/tenants/{tenant_id}/documents/{file_id}")
-    async def delete_document(tenant_id: str, file_id: str):
+    async def delete_document(tenant_id: str, file_id: str, user: dict = Depends(current_user)):
+        await require_tenant_role(tenant_id, user, {"owner", "admin", "manager"})
         try:
             return await app.state.storage.delete_document(tenant_id, file_id)
         except (TenantNotFound, DocumentNotFound) as error:
@@ -590,14 +606,21 @@ def create_app(
             return JSONResponse(status_code=404, content={"error": code})
 
     @app.get("/v1/tenants/{tenant_id}/quota")
-    async def get_quota(tenant_id: str):
+    async def get_quota(tenant_id: str, user: dict = Depends(current_user)):
+        try:
+            await require_tenant_role(tenant_id, user)
+        except HTTPException as error:
+            if error.status_code == 404:
+                return JSONResponse(status_code=404, content={"error": "TENANT_NOT_FOUND"})
+            raise
         try:
             return await app.state.storage.get_quota(tenant_id)
         except TenantNotFound as error:
             return JSONResponse(status_code=404, content={"error": "TENANT_NOT_FOUND"})
 
     @app.post("/v1/tenants/{tenant_id}/api-keys", status_code=201)
-    async def create_api_key(tenant_id: str, request: ApiKeyRequest):
+    async def create_api_key(tenant_id: str, request: ApiKeyRequest, user: dict = Depends(current_user)):
+        await require_tenant_role(tenant_id, user, {"owner", "admin"})
         try:
             return await app.state.api_keys.create(tenant_id, request.scopes)
         except ApiKeyNotFound:
@@ -606,11 +629,13 @@ def create_app(
             return JSONResponse(status_code=400, content={"error": "INVALID_SCOPES"})
 
     @app.get("/v1/tenants/{tenant_id}/api-keys")
-    async def list_api_keys(tenant_id: str):
+    async def list_api_keys(tenant_id: str, user: dict = Depends(current_user)):
+        await require_tenant_role(tenant_id, user, {"owner", "admin"})
         return await app.state.api_keys.list(tenant_id)
 
     @app.post("/v1/tenants/{tenant_id}/api-keys/{key_id}/revoke")
-    async def revoke_api_key(tenant_id: str, key_id: str):
+    async def revoke_api_key(tenant_id: str, key_id: str, user: dict = Depends(current_user)):
+        await require_tenant_role(tenant_id, user, {"owner", "admin"})
         try:
             await app.state.api_keys.revoke(tenant_id, key_id)
         except ApiKeyNotFound:
@@ -618,7 +643,8 @@ def create_app(
         return {"revoked": True}
 
     @app.delete("/v1/tenants/{tenant_id}/api-keys/{key_id}", status_code=204)
-    async def delete_api_key(tenant_id: str, key_id: str):
+    async def delete_api_key(tenant_id: str, key_id: str, user: dict = Depends(current_user)):
+        await require_tenant_role(tenant_id, user, {"owner", "admin"})
         try:
             await app.state.api_keys.delete(tenant_id, key_id)
         except ApiKeyNotFound:
@@ -835,6 +861,12 @@ def create_app(
             return JSONResponse(status_code=404, content={"error": "TENANT_NOT_FOUND"})
         except QueryQuotaExceeded:
             return JSONResponse(status_code=429, content={"error": "QUERY_QUOTA_EXCEEDED"})
+        except EmbedderUnavailable:
+            return JSONResponse(status_code=503, content={"error": "EMBEDDER_UNAVAILABLE"})
+        except RuntimeError as error:
+            if "embedder" in str(error).lower() or "embed" in str(error).lower():
+                return JSONResponse(status_code=503, content={"error": "EMBEDDER_UNAVAILABLE"})
+            raise
 
     @app.get("/v1/tenants/{tenant_id}/chat-logs/export")
     async def export_chat_logs(

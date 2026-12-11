@@ -24,7 +24,8 @@ VECTOR = [1.0, *([0.0] * 1023)]
 
 
 @pytest_asyncio.fixture
-async def live_stack():
+async def live_stack(monkeypatch):
+    monkeypatch.setenv("AUTH_TOKEN_SECRET", "week-six-tests-secret-with-enough-entropy")
     valkey = Redis.from_url(VALKEY_URL, decode_responses=True)
     await valkey.ping()
     await valkey.flushdb()
@@ -49,9 +50,19 @@ async def live_stack():
 async def tenant(client, tenant_id):
     response = await client.post("/v1/tenants", json={"tenant_id": tenant_id, "storage_limit_bytes": 1000000})
     assert response.status_code == 201, response.text
+    signup = await client.post("/v1/auth/signup", json={
+        "email": f"{tenant_id}@example.test", "password": "correct horse battery staple",
+        "tenant_id": tenant_id,
+    })
+    assert signup.status_code == 201, signup.text
+    tokens = getattr(client, "_tenant_tokens", {})
+    tokens[tenant_id] = signup.json()["access_token"]
+    client._tenant_tokens = tokens
+    client.headers.update({"Authorization": f"Bearer {tokens[tenant_id]}"})
 
 
 async def api_key(client, tenant_id, scopes=("query",)):
+    client.headers.update({"Authorization": f"Bearer {client._tenant_tokens[tenant_id]}"})
     response = await client.post(f"/v1/tenants/{tenant_id}/api-keys", json={"scopes": list(scopes)})
     assert response.status_code == 201, response.text
     return response.json()["api_key"]

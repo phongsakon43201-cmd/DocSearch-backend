@@ -127,7 +127,11 @@ async def test_healthz_and_readyz_report_live_and_ready_states():
 
 
 @pytest.mark.asyncio
-async def test_quota_endpoint_returns_plan_metering_and_storage_units():
+async def test_quota_endpoint_returns_plan_metering_and_storage_units(monkeypatch):
+    from contextlib import asynccontextmanager
+    from docguru_backend.auth_service import issue_token
+
+    monkeypatch.setenv("AUTH_TOKEN_SECRET", "final-wrapup-secret-with-enough-entropy")
     app = create_app("postgresql://unused")
     expected = {"plan_type": "on_prem_dgx", "queries_used_monthly": 0,
                 "query_limit_monthly": None, "storage_used_bytes": 12,
@@ -135,9 +139,20 @@ async def test_quota_endpoint_returns_plan_metering_and_storage_units():
                 "storage_limit_gb": 100 / 1024**3, "transactions": [], "versions": []}
     class Storage:
         async def get_quota(self, _tenant_id): return expected
+    class Connection:
+        async def fetchrow(self, query, *_args):
+            if "FROM users" in query:
+                return {"user_id": "00000000-0000-0000-0000-000000000001", "email": "owner@example.test"}
+            return {"role": "owner"}
+        async def fetchval(self, *_args): return True
+    class Pool:
+        @asynccontextmanager
+        async def acquire(self): yield Connection()
     app.state.storage = Storage()
+    app.state.pool = Pool()
+    token = issue_token("00000000-0000-0000-0000-000000000001", "owner@example.test")
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-        response = await client.get("/v1/tenants/t/quota")
+        response = await client.get("/v1/tenants/t/quota", headers={"Authorization": f"Bearer {token}"})
     assert response.status_code == 200
     assert response.json() == expected
 

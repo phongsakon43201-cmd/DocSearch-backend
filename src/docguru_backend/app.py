@@ -4,6 +4,8 @@ from __future__ import annotations
 import asyncio
 import os
 
+import httpx
+
 from fastapi import FastAPI, Response
 from qdrant_client import QdrantClient
 
@@ -26,15 +28,33 @@ def create_production_app() -> FastAPI:
     qdrant_url = os.getenv("QDRANT_URL", "http://qdrant:6333")
     collection = os.getenv("QDRANT_COLLECTION", DEFAULT_COLLECTION)
     qdrant_api_key = os.getenv("QDRANT_API_KEY") or None
+    embedding_url = os.getenv("VLLM_EMBEDDING_URL")
+    embedding_api_key = os.getenv("VLLM_API_KEY") or None
+    embedding_model = os.getenv("EMBEDDING_MODEL", "bge-m3")
     e1_settings.qdrant_url = qdrant_url
     e1_settings.qdrant_api_key = qdrant_api_key or ""
     ingestion_adapter = E1DocumentIngestionAdapter()
     qdrant_client = QdrantClient(url=qdrant_url, api_key=qdrant_api_key)
+    def embed(text: str):
+        endpoint = embedding_url.rstrip("/")
+        if not endpoint.endswith("/embeddings"):
+            endpoint += "/embeddings" if endpoint.endswith("/v1") else "/v1/embeddings"
+        headers = {"Authorization": f"Bearer {embedding_api_key}"} if embedding_api_key else {}
+        response = httpx.post(
+            endpoint,
+            json={"model": embedding_model, "input": text},
+            headers=headers,
+            timeout=30.0,
+        )
+        response.raise_for_status()
+        return response.json()["data"][0]["embedding"]
+
     qdrant_store = QdrantStore(
         qdrant_url,
         collection=collection,
         api_key=qdrant_api_key,
         client=qdrant_client,
+        embedder=embed if embedding_url else None,
         ingestion_adapter=ingestion_adapter,
         pretokenize=lambda text: e1_contract.pretokenize(text).split(),
     )

@@ -674,6 +674,8 @@ def measure_isolated_live_ram(vectors: int, dimensions: int) -> dict[str, Any]:
 
 
 async def run(args: argparse.Namespace) -> dict[str, Any]:
+    previous_auth_secret = os.environ.get("AUTH_TOKEN_SECRET")
+    os.environ["AUTH_TOKEN_SECRET"] = "eval45-harness-secret-with-at-least-32-chars"
     run_id = uuid.uuid4().hex[:12]
     tenant_a = f"tenant-a-{run_id}"
     tenant_b = f"tenant-b-{run_id}"
@@ -701,6 +703,13 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
                         "plan_type": "on_premise", "query_limit_monthly": None,
                     })
                     created.raise_for_status()
+                owner = await api.post("/v1/auth/signup", json={
+                    "email": f"owner-{run_id}@example.test",
+                    "password": "eval45-owner-password",
+                    "tenant_id": tenant_a,
+                })
+                owner.raise_for_status()
+                api.headers.update({"Authorization": f"Bearer {owner.json()['access_token']}"})
                 key_response = await api.post(f"/v1/tenants/{tenant_a}/api-keys", json={"scopes": ["query"]})
                 key_response.raise_for_status()
                 api_key = key_response.json()["api_key"]
@@ -878,6 +887,10 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
             finally:
                 await valkey.aclose()
                 client.close()
+                if previous_auth_secret is None:
+                    os.environ.pop("AUTH_TOKEN_SECRET", None)
+                else:
+                    os.environ["AUTH_TOKEN_SECRET"] = previous_auth_secret
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:

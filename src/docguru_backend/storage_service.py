@@ -317,5 +317,6 @@ def migration_sql() -> str:
             "003_line_webhook_api_keys.sql",
             "004_frontend_integration_gaps.sql",
             "005_calibrate_abstention_threshold.sql",
+            "006_documents_project_id_and_index.sql",
         )
     )

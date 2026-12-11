@@ -51,6 +51,10 @@ def auth(token):
 
 
 async def upload(client, tenant_id, file_id, roles=None):
+    headers = client.headers.get("Authorization")
+    if not headers:
+        _email, token = await signup(client, tenant_id=tenant_id)
+        client.headers.update(auth(token))
     return await client.post(
         f"/v1/tenants/{tenant_id}/documents",
         data={"file_id": file_id, **({"allowed_roles": roles} if roles else {})},
@@ -62,6 +66,7 @@ async def upload(client, tenant_id, file_id, roles=None):
 async def test_document_library_returns_active_rows_quota_and_upload_roles(client):
     tenant_id = await tenant(client)
     _, token = await signup(client, tenant_id=tenant_id)
+    client.headers.update(auth(token))
     uploaded = await upload(client, tenant_id, "handbook", ["manager", "employee"])
     assert uploaded.status_code == 201
     response = await client.get(f"/v1/tenants/{tenant_id}/documents?limit=10&offset=0", headers=auth(token))
@@ -71,7 +76,7 @@ async def test_document_library_returns_active_rows_quota_and_upload_roles(clien
     assert body["storage_limit_bytes"] == 100000
     assert body["documents"][0]["allowed_roles"] == ["manager", "employee"]
     assert body["documents"][0]["file_version"] == 1
-    await client.delete(f"/v1/tenants/{tenant_id}/documents/handbook")
+    await client.delete(f"/v1/tenants/{tenant_id}/documents/handbook", headers=auth(token))
     assert (await client.get(f"/v1/tenants/{tenant_id}/documents", headers=auth(token))).json()["documents"] == []
 
 
@@ -102,7 +107,8 @@ async def test_signup_login_me_and_signed_token_rejection(client):
     })
     assert login.status_code == 200
     assert (await client.get("/v1/auth/me", headers=auth(token))).json()["email"] == email
-    bad = token[:-1] + ("A" if token[-1] != "A" else "B")
+    body, signature = token.split(".", 1)
+    bad = body + "." + ("A" if signature[0] != "A" else "B") + signature[1:]
     assert (await client.get("/v1/auth/me", headers=auth(bad))).status_code == 401
     assert (await client.post("/v1/auth/login", json={
         "email": email, "password": "wrong",
