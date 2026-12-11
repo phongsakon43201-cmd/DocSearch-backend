@@ -1,6 +1,8 @@
 ﻿import asyncio
 from types import SimpleNamespace
 
+import pytest
+
 from docguru_ai import contract
 from docguru_ai.adapters import (
     E1DocumentIngestionAdapter,
@@ -29,6 +31,19 @@ def test_e1_reranker_uses_e2_protocol_and_default_threshold():
     assert isinstance(adapter, RerankerAdapter)
     assert adapter.threshold == 0.30
     assert adapter.rank("คำถาม", [{"chunk_text": "คำตอบ"}])[0]["score"] == 0.45
+
+
+def test_vllm_mode_keeps_model_reranker_fail_closed(monkeypatch):
+    from docguru_ai import index
+
+    monkeypatch.setenv("EMBEDDER_MODE", "vllm")
+    monkeypatch.setattr(
+        index, "reranker",
+        lambda: (_ for _ in ()).throw(ModuleNotFoundError("No module named FlagEmbedding")),
+    )
+
+    with pytest.raises(ModuleNotFoundError, match="FlagEmbedding"):
+        E1RerankerAdapter().rank("question", [{"chunk_text": "answer", "score": 0.9}])
 
 
 def test_tabular_result_exposes_e2_a2ui_blocks():

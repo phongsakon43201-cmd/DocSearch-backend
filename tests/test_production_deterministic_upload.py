@@ -23,18 +23,7 @@ async def test_production_deterministic_txt_upload_query_delete_lifecycle(monkey
 
     monkeypatch.setattr(index, "_client", qdrant)
 
-    class Reranker:
-        threshold = 0.3
-
-        def rank(self, _question, candidates):
-            return [{**candidate, "score": 0.9} for candidate in candidates]
-
-        def abstains(self, candidates):
-            score = candidates[0]["score"] if candidates else 0.0
-            return score < self.threshold, score
-
     async with app.router.lifespan_context(app):
-        app.state.query._reranker = Reranker()
         async with app.state.pool.acquire() as connection:
             await connection.execute(
                 "TRUNCATE api_keys, tenant_members, users, storage_transactions, "
@@ -72,7 +61,9 @@ async def test_production_deterministic_txt_upload_query_delete_lifecycle(monkey
                 "tenant_id": "prod-deterministic", "question": "How many leave days?"
             })
             assert query.status_code == 200, query.text
+            assert query.json()["abstained"] is False
             assert query.json()["sources"][0]["doc_id"] == "memo"
+            assert query.json()["answer"]
 
             deleted = await client.delete(f"{path}/memo", headers=headers)
             assert deleted.status_code == 200, deleted.text

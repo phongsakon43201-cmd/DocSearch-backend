@@ -15,6 +15,7 @@ from typing import Callable
 
 from .config import settings
 from docguru_backend.duckdb_router import TabularQueryResult
+from docguru_backend.embeddings import embedder_mode
 
 
 # ---------------------------------------------------------------- RerankerAdapter (rerank_client.py)
@@ -42,7 +43,12 @@ class E1RerankerAdapter:
     def rank(self, question: str, candidates: list[dict]) -> list[dict]:
         if not candidates:
             return []
-        scores = self._score([[question, c.get("chunk_text", "")] for c in candidates])
+        if self._scorer is None and embedder_mode() == "deterministic":
+            # Use the deterministic retrieval score as the local ranking signal;
+            # the configured reranker remains exclusive to vLLM mode.
+            scores = [c.get("retrieval_score", c.get("score", 0.0)) for c in candidates]
+        else:
+            scores = self._score([[question, c.get("chunk_text", "")] for c in candidates])
         out = []
         for c, s in zip(candidates, scores):
             s = round(min(1.0, max(0.0, float(s))), 4)
