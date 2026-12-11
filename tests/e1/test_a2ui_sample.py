@@ -36,6 +36,7 @@ def test_abstained_example():
     m = _module()
     r = next(e for e in m.examples() if e["name"] == "abstained")["response"]
     assert r["abstained"] and r["citations"] == [] and r["confidence_score"] < r["threshold"]
+    assert r["answer_text"] == "ไม่พบในเอกสาร"
 
 
 def test_exported_file_matches_generator():

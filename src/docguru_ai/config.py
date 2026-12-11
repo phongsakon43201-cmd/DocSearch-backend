@@ -33,7 +33,7 @@ class Settings(BaseSettings):
     embed_model: str = "BAAI/bge-m3"
     rerank_model: str = "BAAI/bge-reranker-v2-m3"
     device: str = "cpu"  # "cuda" บนเครื่องที่มี GPU / DGX Spark
-    rerank_threshold: float = 0.30  # ต่ำกว่านี้ตอบ "ไม่พบข้อมูลในเอกสาร"
+    rerank_threshold: float = 0.30  # ต่ำกว่านี้ตอบ "ไม่พบในเอกสาร"
     chunk_chars: int = 1200
     chunk_overlap: int = 120
 
