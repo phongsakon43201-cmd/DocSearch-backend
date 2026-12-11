@@ -5,6 +5,7 @@ from contextvars import ContextVar
 from typing import Callable, Sequence
 
 from qdrant_client import QdrantClient, models
+from qdrant_client.http.exceptions import UnexpectedResponse
 
 from docguru_backend.contracts import (
     COLLECTION_NAME,
@@ -57,26 +58,32 @@ class QdrantStore:
 
     def initialize(self) -> None:
         if not self.client.collection_exists(self.collection):
-            self.client.create_collection(
-                collection_name=self.collection,
-                vectors_config={
-                    DENSE_VECTOR_NAME: models.VectorParams(
-                        size=self.dense_size,
-                        distance=models.Distance.COSINE,
-                        on_disk=True,
-                        quantization_config=models.TurboQuantization(
-                            turbo=models.TurboQuantQuantizationConfig(
-                                bits=models.TurboQuantBitSize.BITS4,
-                                always_ram=True,
-                            )
-                        ),
-                    )
-                },
-                sparse_vectors_config={SPARSE_VECTOR_NAME: models.SparseVectorParams(
-                    modifier=models.Modifier[SPARSE_MODIFIER.upper()]
-                )},
-                hnsw_config=models.HnswConfigDiff(payload_m=16, m=0),
-            )
+            try:
+                self.client.create_collection(
+                    collection_name=self.collection,
+                    vectors_config={
+                        DENSE_VECTOR_NAME: models.VectorParams(
+                            size=self.dense_size,
+                            distance=models.Distance.COSINE,
+                            on_disk=True,
+                            quantization_config=models.TurboQuantization(
+                                turbo=models.TurboQuantQuantizationConfig(
+                                    bits=models.TurboQuantBitSize.BITS4,
+                                    always_ram=True,
+                                )
+                            ),
+                        )
+                    },
+                    sparse_vectors_config={SPARSE_VECTOR_NAME: models.SparseVectorParams(
+                        modifier=models.Modifier[SPARSE_MODIFIER.upper()]
+                    )},
+                    hnsw_config=models.HnswConfigDiff(payload_m=16, m=0),
+                )
+            except UnexpectedResponse as error:
+                # Every Uvicorn worker initializes the shared collection on startup.
+                # Treat another worker winning the create race as success.
+                if error.status_code != 409 or not self.client.collection_exists(self.collection):
+                    raise
 
         existing = self.client.get_collection(self.collection).payload_schema or {}
         for index_spec in PAYLOAD_INDEX_SPECS:
@@ -101,12 +108,19 @@ class QdrantStore:
                     lowercase=schema["lowercase"],
                 )
             if field_name not in existing:
-                self.client.create_payload_index(
-                    self.collection,
-                    field_name=field_name,
-                    field_schema=field_schema,
-                    wait=True,
-                )
+                try:
+                    self.client.create_payload_index(
+                        self.collection,
+                        field_name=field_name,
+                        field_schema=field_schema,
+                        wait=True,
+                    )
+                except UnexpectedResponse as error:
+                    if error.status_code != 409:
+                        raise
+                    refreshed = self.client.get_collection(self.collection).payload_schema or {}
+                    if field_name not in refreshed:
+                        raise
 
     @staticmethod
     def document_filter(tenant_id: str, doc_id: str) -> models.Filter:

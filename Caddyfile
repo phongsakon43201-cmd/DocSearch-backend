@@ -1,0 +1,11 @@
+{$DOMAIN} {
+    # TLS is inserted by scripts/caddy-entrypoint.sh for internal or enterprise modes.
+    __TLS_DIRECTIVE__
+
+    reverse_proxy backend:8000 {
+        flush_interval -1
+        header_up X-API-Key {http.request.header.X-API-Key}
+        header_up X-Line-Signature {http.request.header.X-Line-Signature}
+        header_up X-Qdrant-Route-Affinity {http.request.header.X-Qdrant-Route-Affinity}
+    }
+}

@@ -31,10 +31,14 @@ def test_packager_dry_run_creates_verifiable_bundle(tmp_path: Path):
     bundle = output / "docguru-dgx-bundle-test"
     assert (bundle / "images").is_dir()
     assert (bundle / "models/offline-model/weights.bin").read_bytes() == b"model"
+    assert (bundle / "Caddyfile").is_file()
+    assert (bundle / "scripts/caddy-entrypoint.sh").is_file()
     manifest = bundle / "bundle_manifest.json"
     original_manifest = manifest.read_bytes()
     data = json.loads(original_manifest)
     assert data['version'] == 'test'
+    assert "caddy:2-alpine" in data["images"]
+    assert "docguru-backend:0.1.0" in data["images"]
     assert all("paddleocr-genai-vllm-server" not in image for image in data["images"])
     assert data["optional_images"] == [{
         "service": "paddleocr-vl-server",

@@ -43,10 +43,39 @@ db_user="${db_user:-docguru}"
 read -r -s -p "PostgreSQL password: " db_password
 printf '\n'
 [[ -n "$db_password" ]] || { echo "Password cannot be empty" >&2; exit 1; }
+encoded_user="$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$db_user")"
+encoded_password="$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$db_password")"
+encoded_database="$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$db_name")"
 upsert_env POSTGRES_DB "$db_name"
 upsert_env POSTGRES_USER "$db_user"
 upsert_env POSTGRES_PASSWORD "$db_password"
+upsert_env DATABASE_URL "postgresql://${encoded_user}:${encoded_password}@postgres:5432/${encoded_database}"
 unset db_password
+unset encoded_user
+unset encoded_password
+unset encoded_database
+read -r -s -p "AUTH_TOKEN_SECRET (at least 32 characters): " auth_secret
+printf '\n'
+[[ ${#auth_secret} -ge 32 && "$auth_secret" != CHANGE_ME* ]] || {
+  echo "AUTH_TOKEN_SECRET must be a non-placeholder secret of at least 32 characters" >&2; exit 1;
+}
+upsert_env AUTH_TOKEN_SECRET "$auth_secret"
+unset auth_secret
+read -r -p "Public or internal deployment domain [docguru.local]: " domain
+upsert_env DOMAIN "${domain:-docguru.local}"
+read -r -p "TLS mode: auto, internal, or cert [internal]: " tls_mode
+tls_mode="${tls_mode:-internal}"
+[[ "$tls_mode" == "auto" || "$tls_mode" == "internal" || "$tls_mode" == "cert" ]] || {
+  echo "TLS mode must be auto, internal, or cert" >&2; exit 2;
+}
+upsert_env TLS_MODE "$tls_mode"
+upsert_env DEPLOYMENT_FILES_DIR ".."
+if [[ "$tls_mode" == "cert" ]]; then
+  read -r -p "Enterprise certificate path inside Caddy container [/etc/caddy/certs/fullchain.pem]: " cert_file
+  read -r -p "Enterprise private key path inside Caddy container [/etc/caddy/certs/privkey.pem]: " key_file
+  upsert_env TLS_CERT_FILE "${cert_file:-/etc/caddy/certs/fullchain.pem}"
+  upsert_env TLS_KEY_FILE "${key_file:-/etc/caddy/certs/privkey.pem}"
+fi
 read -r -p "Backup directory on NVMe [/mnt/nvme/docguru/backups]: " backup_path
 upsert_env BACKUP_ROOT "${backup_path:-/mnt/nvme/docguru/backups}"
 read -r -p "Executable ingestion quiesce hook path: " quiesce_hook

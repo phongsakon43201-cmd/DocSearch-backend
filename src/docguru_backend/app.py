@@ -1,0 +1,71 @@
+"""Production ASGI entrypoint and dependency health endpoints."""
+from __future__ import annotations
+
+import asyncio
+import os
+
+from fastapi import FastAPI, Response
+from qdrant_client import QdrantClient
+
+from docguru_backend.api import create_app
+from docguru_backend.qdrant_store import DEFAULT_COLLECTION, QdrantStore
+
+
+def create_production_app() -> FastAPI:
+    database_url = os.getenv(
+        "DATABASE_URL", "postgresql://docguru:docguru_local@postgres:5432/docguru"
+    )
+    qdrant_url = os.getenv("QDRANT_URL", "http://qdrant:6333")
+    collection = os.getenv("QDRANT_COLLECTION", DEFAULT_COLLECTION)
+    qdrant_api_key = os.getenv("QDRANT_API_KEY") or None
+    qdrant_client = QdrantClient(url=qdrant_url, api_key=qdrant_api_key)
+    qdrant_store = QdrantStore(
+        qdrant_url, collection=collection, api_key=qdrant_api_key, client=qdrant_client
+    )
+    application = create_app(
+        database_url, qdrant_store=qdrant_store, close_qdrant_client=True
+    )
+    application.state.qdrant_store = qdrant_store
+    application.state.auth_token_secret = os.getenv("AUTH_TOKEN_SECRET", "")
+
+    @application.get("/healthz", include_in_schema=False)
+    async def healthz():
+        return {"status": "ok"}
+
+    @application.get("/readyz", include_in_schema=False)
+    async def readyz(response: Response):
+        statuses: dict[str, str] = {}
+        pool = getattr(application.state, "pool", None)
+        try:
+            if pool is None or await pool.fetchval("SELECT 1") != 1:
+                raise RuntimeError("PostgreSQL is not ready")
+            statuses["postgres"] = "ok"
+        except Exception:
+            statuses["postgres"] = "error"
+
+        store = getattr(application.state, "qdrant_store", None)
+        try:
+            if store is None or not await asyncio.to_thread(
+                store.client.collection_exists, store.collection
+            ):
+                raise RuntimeError("Qdrant collection is not ready")
+            statuses["qdrant"] = "ok"
+        except Exception:
+            statuses["qdrant"] = "error"
+
+        valkey = getattr(application.state, "owned_valkey", None)
+        try:
+            if valkey is None or not await valkey.ping():
+                raise RuntimeError("Valkey is not ready")
+            statuses["valkey"] = "ok"
+        except Exception:
+            statuses["valkey"] = "error"
+
+        is_ready = all(status == "ok" for status in statuses.values())
+        response.status_code = 200 if is_ready else 503
+        return {"status": "ready" if is_ready else "degraded", "dependencies": statuses}
+
+    return application
+
+
+app = create_production_app()

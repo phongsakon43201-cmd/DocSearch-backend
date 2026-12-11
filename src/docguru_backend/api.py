@@ -132,17 +132,20 @@ def create_app(
     line_content_fetcher: LineContentFetcher | None = None,
     receipt_inspector: ReceiptInspectorAdapter | None = None,
     rate_limiter: RateLimiter | None = None,
+    close_qdrant_client: bool = False,
 ) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         app.state.owned_valkey = None
         pool = await asyncpg.create_pool(database_url, min_size=1, max_size=10)
         try:
-            async with pool.acquire() as connection:
-                await connection.execute(migration_sql())
+            if os.getenv("DOCGURU_SKIP_STARTUP_MIGRATIONS") != "1":
+                async with pool.acquire() as connection:
+                    await connection.execute(migration_sql())
             app.state.pool = pool
             if qdrant_store is not None:
                 await asyncio.to_thread(qdrant_store.initialize)
+            app.state.qdrant_store = qdrant_store
             app.state.storage = StorageService(pool, qdrant_store=qdrant_store)
             app.state.query = QueryService(
                 pool, qdrant_store, reranker=RerankClient(rerank_threshold)
@@ -167,6 +170,8 @@ def create_app(
         finally:
             if app.state.owned_valkey is not None:
                 await app.state.owned_valkey.aclose()
+            if qdrant_store is not None and close_qdrant_client:
+                await asyncio.to_thread(qdrant_store.client.close)
             await pool.close()
 
     app = FastAPI(title="DocGuru Storage API", lifespan=lifespan)

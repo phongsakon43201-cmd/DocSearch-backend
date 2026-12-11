@@ -1,0 +1,8 @@
+asyncpg
+duckdb
+fastapi
+httpx
+python-multipart
+qdrant-client
+redis>=5.0
+uvicorn[standard]

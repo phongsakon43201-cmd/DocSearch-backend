@@ -109,10 +109,12 @@ def create_bundle(output: Path, version: str, models: list[str], dry_run: bool,
     for directory in ("images", "models", "compose", "scripts"):
         (bundle / directory).mkdir(parents=True, exist_ok=True)
     shutil.copy2(ROOT / "docker-compose.yml", bundle / "compose/docker-compose.yml")
+    shutil.copy2(ROOT / "Caddyfile", bundle / "Caddyfile")
     paddle_config = ROOT / "paddleocr_vllm.yml"
     if paddle_config.is_file():
         shutil.copy2(paddle_config, bundle / "compose/paddleocr_vllm.yml")
     for name in ("airgap_boot.sh", "run_maintenance.py", "dgx-airgap-install-wizard.sh",
+                 "caddy-entrypoint.sh",
                  "maintenance.cron", "backup_restore.sh"):
         source = ROOT / "scripts" / name
         if source.is_file():

@@ -21,11 +21,21 @@ py -3 -m venv .venv
 .\.venv\Scripts\python.exe -m pytest -q
 ```
 
-The local override runs Qdrant CPU-only with a 4 GB memory limit; PostgreSQL and Valkey are also included. The test suite currently reports **64 passed**. To start the FastAPI app locally after services are available, run:
+The local override runs Qdrant CPU-only with a 4 GB memory limit; PostgreSQL and Valkey are also included. The test suite currently reports **74 passed**. To start the FastAPI app locally after services are available, run:
 
 ```powershell
 .\.venv\Scripts\python.exe -m uvicorn docguru_backend.api:app --app-dir src --host 127.0.0.1 --port 8000
 ```
+
+To exercise the containerized API locally, configure a real `AUTH_TOKEN_SECRET` in `.env` and start the base stack with its local override:
+
+```powershell
+docker compose -f docker-compose.yml -f docker-compose.local.yml up -d --build backend reverse-proxy
+curl.exe -k https://localhost:8443/healthz
+curl.exe -k https://localhost:8443/readyz
+```
+
+The local proxy uses Caddy's internal CA. Production Cloud SaaS deployments set `DOMAIN` to a public DNS name and `TLS_MODE=auto` so Caddy obtains HTTPS certificates automatically. Air-gapped deployments can use `TLS_MODE=internal`, or `TLS_MODE=cert` with `TLS_CERT_FILE` and `TLS_KEY_FILE` pointing to files mounted from `certs/`. `UVICORN_WORKERS` defaults to four; the backend runs as a non-root user and applies migrations before starting workers. `/healthz` reports process liveness; `/readyz` reports PostgreSQL, Qdrant, and Valkey dependency status.
 
 ### Production / NVIDIA DGX Spark
 
@@ -49,6 +59,14 @@ bash scripts/dgx-airgap-install-wizard.sh
 
 The wizard expects bundle files such as `bundle_manifest.json` and `SHA256SUMS`; it is not a bootstrap command for an unpackaged source checkout.
 
+Build the backend image for the target architecture and pull Caddy before creating an air-gapped bundle; the packager includes both images from the production Compose file and verifies they are `linux/arm64` for DGX Spark:
+
+```bash
+docker compose -f docker-compose.yml build backend
+docker pull --platform linux/arm64 caddy:2-alpine
+python3 scripts/airgap_packager.py --model <typhoon-dir> --model <bge-dir> --model <typhoon-ocr-dir> --model <openthai-dir>
+```
+
 ## Backend modules and interfaces
 
 | Area | Verified implementation |
@@ -65,7 +83,7 @@ The wizard expects bundle files such as `bundle_manifest.json` and `SHA256SUMS`;
 
 ## Tests and Eval #4 / #5
 
-The repository test suite was run with `.venv\Scripts\python.exe -m pytest -q`: **64 passed**.
+The repository test suite was run with `.venv\Scripts\python.exe -m pytest -q`: **74 passed**.
 
 The committed [Eval #4/#5 report](docs/reports/eval4_eval5_report.md) records these measured results:
 

@@ -1,0 +1,14 @@
+.git
+.venv
+__pycache__
+*.py[cod]
+.pytest_cache
+.scratch
+tests
+results
+tmp_pst
+dist
+handoff-e2-to-e1-e3
+handoff-e2-to-e1-e3.zip
+.env
+*.log
