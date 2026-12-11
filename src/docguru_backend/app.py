@@ -3,6 +3,11 @@ from __future__ import annotations
 
 import asyncio
 import os
+from pathlib import Path
+
+from docguru_backend.local_env import load_local_env
+
+load_local_env(Path(__file__).resolve().parents[2] / ".env")
 
 import httpx
 

@@ -7,6 +7,7 @@ import hmac
 import io
 import json
 import os
+from pathlib import Path
 from contextlib import asynccontextmanager
 from datetime import date
 
@@ -24,8 +25,19 @@ from uuid import UUID
 
 from pydantic import BaseModel, Field
 
+from docguru_backend.local_env import load_local_env
+
+load_local_env(Path(__file__).resolve().parents[2] / ".env")
+
 from docguru_backend.qdrant_store import QdrantStore
-from docguru_backend.auth_service import hash_password, issue_token, verify_password, verify_token
+from docguru_backend.auth_service import (
+    AuthTokenSecretUnavailable,
+    auth_token_secret,
+    hash_password,
+    issue_token,
+    verify_password,
+    verify_token,
+)
 
 from docguru_backend.storage_service import (
     DocumentNotFound,
@@ -201,7 +213,12 @@ def create_app(
     async def invalid_request(_request, _error):
         return JSONResponse(status_code=400, content={"error": "INVALID_REQUEST"})
 
+    @app.exception_handler(AuthTokenSecretUnavailable)
+    async def auth_token_secret_unavailable(_request, _error):
+        return JSONResponse(status_code=503, content={"error": "AUTH_TOKEN_SECRET_UNAVAILABLE"})
+
     async def authenticated_user(authorization: str | None):
+        auth_token_secret()
         if not authorization or not authorization.startswith("Bearer "):
             raise HTTPException(status_code=401, detail="AUTHENTICATION_REQUIRED")
         claims = verify_token(authorization[7:])
@@ -241,6 +258,7 @@ def create_app(
 
     @app.post("/v1/auth/signup", status_code=201)
     async def signup(request: SignupRequest):
+        auth_token_secret()
         email = request.email.strip().lower()
         if "@" not in email:
             raise HTTPException(status_code=400, detail="INVALID_EMAIL")
@@ -282,6 +300,7 @@ def create_app(
 
     @app.post("/v1/auth/login")
     async def login(request: LoginRequest):
+        auth_token_secret()
         async with app.state.pool.acquire() as connection:
             user = await connection.fetchrow(
                 "SELECT user_id,email,password_hash FROM users WHERE lower(email)=$1",

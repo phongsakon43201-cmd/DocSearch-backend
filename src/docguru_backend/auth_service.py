@@ -10,6 +10,17 @@ import time
 import uuid
 
 
+class AuthTokenSecretUnavailable(RuntimeError):
+    """Raised when token signing cannot use a sufficiently long secret."""
+
+
+def auth_token_secret() -> str:
+    secret = os.getenv("AUTH_TOKEN_SECRET", "")
+    if len(secret) < 32:
+        raise AuthTokenSecretUnavailable("AUTH_TOKEN_SECRET must contain at least 32 characters")
+    return secret
+
+
 def hash_password(password: str) -> str:
     salt = secrets.token_bytes(16)
     derived = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=2**14, r=8, p=1)
@@ -34,9 +45,7 @@ def verify_password(password: str, encoded: str) -> bool:
 
 
 def issue_token(user_id: str, email: str) -> str:
-    secret = os.getenv("AUTH_TOKEN_SECRET", "")
-    if len(secret) < 32:
-        raise RuntimeError("AUTH_TOKEN_SECRET must contain at least 32 characters")
+    secret = auth_token_secret()
     payload = json.dumps({"sub": user_id, "email": email,
                           "exp": int(time.time()) + 60 * 60 * 24},
                          separators=(",", ":")).encode()
@@ -46,8 +55,9 @@ def issue_token(user_id: str, email: str) -> str:
 
 
 def verify_token(token: str) -> dict | None:
-    secret = os.getenv("AUTH_TOKEN_SECRET", "")
-    if len(secret) < 32:
+    try:
+        secret = auth_token_secret()
+    except AuthTokenSecretUnavailable:
         return None
     try:
         body, signature_text = token.split(".", 1)
